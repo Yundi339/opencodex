@@ -51,12 +51,11 @@ describe("npm update allows bun's postinstall (#8361)", () => {
     );
   });
 
-  test("update checks resolve the fork release before consulting the npm registry", () => {
-    const updateEntry = readFileSync(repoPath("src/update/index.ts"), "utf8");
-    const updateJob = readFileSync(repoPath("src/update/job.ts"), "utf8");
-    const notify = readFileSync(repoPath("src/update/notify.ts"), "utf8");
-    expect(updateEntry).toContain("resolveForkRelease(tag)?.version ?? latestVersion");
-    expect(updateJob).toContain("resolveForkRelease(channel)?.version ?? latestVersion(channel)");
-    expect(notify).toContain("resolveForkRelease(channel)?.version ?? latestVersion(channel)");
+  test("no update check falls back to the npm registry", () => {
+    for (const file of ["index", "job", "notify", "orchestrated-entry"]) {
+      const source = readFileSync(repoPath(`src/update/${file}.ts`), "utf8");
+      expect(source).toContain("resolveForkRelease(");
+      expect(source.replace("export function latestVersion(", "")).not.toMatch(/(?<![.\w])latestVersion\(/);
+    }
   });
 });

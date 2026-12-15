@@ -10,7 +10,6 @@ import {
   type Channel,
   currentVersion,
   detectInstall,
-  latestVersion,
   runUpdate,
   updateCommandStr,
   updateTag,
@@ -241,7 +240,7 @@ export function triggerBackgroundRefreshIfStale(channel: Channel, cache: Version
  * a failed fetch retries on the next start.
  */
 export async function refreshVersionCache(channel: Channel): Promise<void> {
-  const latest = resolveForkRelease(channel)?.version ?? latestVersion(channel);
+  const latest = resolveForkRelease(channel)?.version;
   if (latest) writeFreshVersionCache(channel, latest);
 }
 
@@ -253,7 +252,7 @@ function dismissVersion(channel: Channel, version: string): void {
 }
 
 function renderPrompt(current: string, latest: string, channel: Channel): string {
-  const command = updateCommandStr(detectInstall(), channel);
+  const command = updateCommandStr(detectInstall(), channel, latest);
   return [
     "",
     `  \x1b[38;5;141m✨ Update available!\x1b[0m  \x1b[2m${current} -> ${latest}\x1b[0m`,

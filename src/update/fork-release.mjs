@@ -38,7 +38,9 @@ export function forkInstallSpec(version, tag) {
 }
 
 /**
- * The newest released version on a channel, or null when the source cannot be read.
+ * The newest released version on a channel, or one exact released version when `channel` is a
+ * version number. Null when the source cannot be read or has no such release; callers treat that
+ * as "no target" and never fall back to the public registry, which carries the upstream build.
  *
  * Synchronous on purpose: it is called from the launcher and from pre-flight checks that run
  * before the proxy is stopped, and from the notification cache on the CLI's cold path. The fetch

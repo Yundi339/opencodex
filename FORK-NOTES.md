@@ -26,10 +26,12 @@ one of them against this list before treating it as a regression:
 | `tests/responses/stalled-reader-memory.test.ts` | the repetition guard reads one chunk ahead in a Combo, and it cuts the fixture's repeated output |
 | `tests/server/server-auth.test.ts` (one case) | an SSE response opens with an `: upstream activity` comment |
 | `tests/adapters/google/gemini-4-argon-antigravity.test.ts`, `gemini-web-search`, `google-antigravity-wire`, `gemini-37-flash-migration`, `antigravity-account-roster`; `tests/responses/protocol-argon-thought-boundary`; `tests/codex-integration/codex-catalog` (one case) | the fork's Antigravity model roster and wire ids |
+| `tests/update/*`: `update-orchestrated-entry`, `-own-path`, `-downgrade`, `-pnpm-entry`, `-pnpm-global-store-entry`, `update-bun-ownership-lease`, `update-npm-timeout`, `update-recovery-boundaries`, `update-home-launcher` | the fixtures serve an upstream version from a fake npm registry. Every update entry here reads this fork's GitHub releases and stops when it finds none |
 | `tests/responses/responses-core-modules.test.ts` (line limit), `tests/ci-workflows/*` (docs parity, release line, file-size ratchet) | the fork's README, release naming and file sizes |
 
 Run the suite with `OCX_CAPACITY_LADDER=0`. With the paced ladder on (up to 90 s a turn) more fixtures time out,
-and one timed-out case can take the rest of its file with it.
+and one timed-out case can take the rest of its file with it. Put a real `node` first on `PATH`: a version-manager
+shim tries to download Node inside each test's empty home.
 
 Environment-only failures unrelated to this fork (they fail on a pristine checkout of the upstream base too):
 `tests/server/management-provider-validation.test.ts` and

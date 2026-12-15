@@ -6,9 +6,11 @@
  * when the source cannot be read: a release lookup must never fail an update, it may only leave
  * one unavailable.
  *
- * Usage: <runtime> fork-release-worker.mjs <channel> [repo]
+ * Usage: <runtime> fork-release-worker.mjs <channel | version> [repo]
  */
-const channel = process.argv[2] === "preview" ? "preview" : "latest";
+const requested = process.argv[2] ?? "latest";
+const exact = /^v?\d+\.\d+\.\d+/.test(requested) ? requested.replace(/^v/, "") : null;
+const channel = requested === "preview" ? "preview" : "latest";
 const repo = process.argv[3] || "skyhua0224/opencodex";
 
 function fail() {
@@ -16,7 +18,8 @@ function fail() {
 }
 
 try {
-  const response = await fetch("https://api.github.com/repos/" + repo + "/releases?per_page=30", {
+  const path = exact ? "/releases/tags/v" + encodeURIComponent(exact) : "/releases?per_page=30";
+  const response = await fetch("https://api.github.com/repos/" + repo + path, {
     headers: {
       accept: "application/vnd.github+json",
       "user-agent": "opencodex-fork-update",
@@ -25,13 +28,14 @@ try {
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) fail();
-  const releases = await response.json();
+  const body = await response.json();
+  const releases = exact ? [body] : body;
   if (!Array.isArray(releases)) fail();
   const usable = releases.filter(entry => entry
     && typeof entry === "object"
     && entry.draft !== true
     && typeof entry.tag_name === "string"
-    && (channel === "preview" || entry.prerelease !== true));
+    && (exact !== null || channel === "preview" || entry.prerelease !== true));
   const release = usable[0];
   if (!release) fail();
   const version = release.tag_name.replace(/^v/, "");

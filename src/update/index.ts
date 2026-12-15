@@ -412,7 +412,7 @@ export function checkUpdatePackageIntegrity(
   owner?: PnpmGlobalOwner,
 ): { ok: true; integrity: string } | { ok: false; reason: string } | { ok: "skipped"; reason: string } {
   if (version && isForkReleaseVersion(version) && !process.env.OCX_UPDATE_SPEC?.trim()) {
-    const release = resolveForkRelease("latest");
+    const release = resolveForkRelease(version);
     if (!release || release.version !== version) {
       return { ok: "skipped", reason: `fork release ${version} is not currently readable` };
     }
@@ -551,7 +551,12 @@ async function runUpdateWithSession(child: Extract<OrchestratedChildArgs, { ok: 
     process.exit(1);
   }
   const owner = ownerResult?.ok ? ownerResult.owner : undefined;
-  const latest = child?.version ?? resolveForkRelease(tag)?.version ?? latestVersion(tag, installer, owner);
+  const latest = child?.version ?? resolveForkRelease(tag)?.version;
+  if (!latest) {
+    console.error("⚠️  Could not read this fork's releases from GitHub; aborting before stopping the proxy.");
+    if (child) { process.exitCode = 1; return; }
+    process.exit(1);
+  }
   if (latest && latest === current) {
     console.log(`Already on the latest ${tag} version (v${latest}).`);
     if (child) process.exitCode = 1;
