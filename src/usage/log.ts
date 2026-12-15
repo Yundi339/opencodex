@@ -1516,6 +1516,19 @@ export function currentUsageLogRevision(): UsageLogRevision | null {
   }
 }
 
+/** Read the ledger identity at an explicit path (the snapshot trimmer targets the
+ *  replacement file before it becomes the live log, so the live path is not enough). */
+export function usageFileRevision(path: string): UsageLogRevision | null {
+  if (!existsSync(path)) return null;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    return usageLogRevision(path, fd, fstatSync(fd));
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 async function parseUsageTextCooperatively(text: string, signal: AbortSignal): Promise<{
   entries: PersistedUsageEntry[];
   entriesDropped: number;

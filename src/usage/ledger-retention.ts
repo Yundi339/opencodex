@@ -106,7 +106,10 @@ export function enforceUsageLedgerSizeLimit(
    * from its inputs and outputs, and a contract nothing can drive is a contract nobody has
    * checked.
    */
-  options: { onSpanCopied?: () => void } = {},
+  options: {
+    onSpanCopied?: () => void;
+    prepareSummary?: (source: UsageLogRevision, replacementPath: string, removedBytes: number) => void;
+  } = {},
 ): UsageLedgerRetentionResult {
   if (maxBytes === undefined || !Number.isSafeInteger(maxBytes) || maxBytes < MIN_USAGE_LEDGER_MAX_BYTES) {
     return { kind: "disabled" };
@@ -145,6 +148,7 @@ export function enforceUsageLedgerSizeLimit(
       sourceClosed = true;
       options.onSpanCopied?.();
     }, {
+      afterTempWrite: tempPath => options.prepareSummary?.(captured, tempPath, start),
       // The last possible moment. Anything that appended, replaced or rewrote the ledger while
       // the copy ran moves size, inode or revision metadata, and the throw leaves both the
       // original file and that write exactly as they are.

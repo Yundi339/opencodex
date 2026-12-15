@@ -2,7 +2,7 @@ import { useTargetOAuthState } from "./use-target-oauth-state";
 import { readUsageResponseJson, usageSummary30dResourceKey } from "../usage-summary-resource";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ProviderWorkspaceShell, { type AddProviderIntent } from "../components/provider-workspace/ProviderWorkspaceShell";
-import ProviderDetails from "../components/provider-workspace/ProviderDetails";
+import ProviderDetails, { type ProviderDetailTab } from "../components/provider-workspace/ProviderDetails";
 import type { ProviderAuthHandlers } from "../components/provider-workspace/types";
 import { matchingWorkspacePreset, type CatalogPreset } from "../components/provider-catalog/provider-presets";
 import { isAccountProvider, type WorkspaceProvider } from "../provider-workspace/catalog";
@@ -259,6 +259,9 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
   const [busy, setBusy] = useState<string | null>(null);
   const [loginInfo, setLoginInfo] = useState<{ provider: string; url?: string; instructions?: string; deviceCode?: string; browserLaunch?: BrowserLaunch } | null>(null);
   const [workspaceSelected, setWorkspaceSelected] = useState<string | null>(null);
+  // Persist the active detail tab across provider switches so clicking 用量 and then
+  // another provider keeps showing usage instead of resetting to the overview tab.
+  const [providerDetailTab, setProviderDetailTab] = useState<ProviderDetailTab>("overview");
   const [addIntent, setAddIntent] = useState<AddProviderIntent | null>(null);
   const [removeConfirmName, setRemoveConfirmName] = useState<string | null>(null);
   // A destructive confirmation belongs to the target that opened it. Close it when the
@@ -698,6 +701,8 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
           return (
           <ProviderDetails
             key={item.name}
+            initialTab={providerDetailTab}
+            onTabChange={setProviderDetailTab}
             item={item}
             preset={matchingWorkspacePreset(item, presetResource.data ?? [])}
             usageTotals={data.usageTotals}

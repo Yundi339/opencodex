@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
@@ -7,6 +7,9 @@ import { startServer } from "../../src/server";
 import { AUTH_MATRIX } from "../../src/server/auth-cors";
 import { clearApiKeyUsageCacheForTests, readApiKeyUsageRollup, rollupApiKeyUsage } from "../../src/server/management/api-key-usage";
 import { resetUsageAggregateCacheForTests } from "../../src/server/management/usage-aggregate-cache";
+import { clearProviderDailyUsageCacheForTests, prepareProviderUsageTrim, readProviderDailyUsage, refreshProviderUsageSnapshot } from "../../src/server/management/provider-daily-usage";
+import { enforceUsageLedgerSizeLimit } from "../../src/usage/ledger-retention";
+import { MIN_USAGE_LEDGER_MAX_BYTES } from "../../src/usage/retention-contract";
 import * as usageLedgerScannerModule from "../../src/usage/ledger-scanner";
 import { appendUsageEntry, normalizeUsageEntryForTest, usageLogPath, type PersistedUsageEntry } from "../../src/usage/log";
 import type { OcxConfig } from "../../src/types";
@@ -663,6 +666,152 @@ describe("rollupApiKeyUsage", () => {
   test("no attributable row means no attributionSince at all", () => {
     const { attributionSince } = rollupApiKeyUsage([row({})], ["k"], now);
     expect(attributionSince).toBeUndefined();
+  });
+
+  test("provider days separate loopback, configured keys and unknown old records", async () => {
+    const current = Date.now();
+    const entries = [
+      row({ timestamp: current - 1000, admissionKind: "loopback", provider: "a", totalTokens: 10 }),
+      row({ timestamp: current - 1000, admissionKind: "configured", apiKeyId: "key-one", provider: "a", totalTokens: 20 }),
+      row({ timestamp: current - 1000, provider: "a", totalTokens: 5 }),
+      row({ timestamp: current - 1000, admissionKind: "configured", apiKeyId: "key-one", provider: "b", totalTokens: 40 }),
+    ];
+    writeFileSync(usageLogPath(), entries.map(value => JSON.stringify(value)).join("\n") + "\n");
+    const result = await readProviderDailyUsage("a", ["key-one"], current);
+    expect(result.days).toHaveLength(1);
+    expect(result.days[0]).toMatchObject({ requests: 3, totalTokens: 35 });
+    expect(result.days[0]!.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "loopback", totalTokens: 10 }),
+      expect.objectContaining({ kind: "configured", keyId: "key-one", totalTokens: 20 }),
+      expect.objectContaining({ kind: "unknown", totalTokens: 5 }),
+    ]));
+  });
+
+  test("provider daily snapshot survives restart, shares providers and incorporates appends and replacements", async () => {
+    const current = Date.now();
+    const entry = (provider: string, tokens: number) => JSON.stringify(row({ timestamp: current - 1000, admissionKind: "configured", apiKeyId: "key-one", provider, totalTokens: tokens })) + "\n";
+    writeFileSync(usageLogPath(), entry("a", 10) + entry("b", 20));
+    expect((await readProviderDailyUsage("a", ["key-one"], current)).days[0]?.totalTokens).toBe(10);
+    clearProviderDailyUsageCacheForTests();
+    expect((await readProviderDailyUsage("b", ["key-one"], current)).days[0]?.totalTokens).toBe(20);
+    appendFileSync(usageLogPath(), entry("a", 5));
+    expect((await readProviderDailyUsage("a", ["key-one"], current)).days[0]?.totalTokens).toBe(15);
+    expect((await readProviderDailyUsage("b", ["key-one"], current)).days[0]?.totalTokens).toBe(20);
+    writeFileSync(usageLogPath(), entry("b", 7));
+    expect((await readProviderDailyUsage("a", ["key-one"], current)).days).toHaveLength(0);
+    expect((await readProviderDailyUsage("b", ["key-one"], current)).days[0]?.totalTokens).toBe(7);
+  });
+
+  test("provider daily window folds rollover appends into stored day totals and ages them out", async () => {
+    const current = Date.now();
+    const entry = (provider: string, tokens: number, timestamp: number) => JSON.stringify(row({ timestamp, admissionKind: "configured", apiKeyId: "key-one", provider, totalTokens: tokens })) + "\n";
+    writeFileSync(usageLogPath(), entry("a", 10, current));
+    expect((await readProviderDailyUsage("a", ["key-one"], current)).days).toHaveLength(1);
+    clearProviderDailyUsageCacheForTests();
+    appendFileSync(usageLogPath(), entry("a", 5, current + 2 * 86400000));
+    const originalScan = usageLedgerScannerModule.scanUsageLedgerCooperatively;
+    let scans = 0;
+    const scanSpy = spyOn(usageLedgerScannerModule, "scanUsageLedgerCooperatively").mockImplementation(async options => {
+      scans += 1;
+      return originalScan(options);
+    });
+    const rolled = await readProviderDailyUsage("a", ["key-one"], current + 2 * 86400000);
+    try {
+      expect(scans).toBe(1);
+      expect(rolled.days.map(day => day.day)).toHaveLength(2);
+      expect(rolled.days[0]?.totalTokens).toBe(5);
+      scans = 0;
+      expect((await readProviderDailyUsage("a", ["key-one"], current + 5 * 86400000)).days).toHaveLength(2);
+      expect((await readProviderDailyUsage("a", ["key-one"], current + 32 * 86400000)).days).toHaveLength(0);
+      expect(scans).toBe(0);
+    } finally {
+      scanSpy.mockRestore();
+    }
+  });
+
+  test("same-day usage survives aborted trims, consecutive trims and snapshot reloads", async () => {
+    const current = Date.now();
+    const ids = ["key-one"];
+    const entry = (requestId: string) => JSON.stringify({
+      ...row({ requestId, timestamp: current, admissionKind: "configured", apiKeyId: ids[0], provider: "a", totalTokens: 10 }),
+      padding: "x".repeat(16 * 1024),
+    }) + "\n";
+    const batch = (name: string) => Array.from({ length: 100 }, (_, index) => entry(name + index)).join("");
+    clearProviderDailyUsageCacheForTests();
+    writeFileSync(usageLogPath(), batch("a"));
+    expect((await readProviderDailyUsage("a", ids, current)).totals.requests).toBe(100);
+
+    expect(enforceUsageLedgerSizeLimit(MIN_USAGE_LEDGER_MAX_BYTES, {
+      onSpanCopied: () => appendFileSync(usageLogPath(), entry("raced")),
+      prepareSummary: prepareProviderUsageTrim,
+    }).kind).toBe("deferred");
+    clearProviderDailyUsageCacheForTests();
+    expect((await readProviderDailyUsage("a", ids, current)).totals.requests).toBe(101);
+
+    for (let round = 0; round < 2; round++) {
+      const before = 101 + round * 100;
+      expect(enforceUsageLedgerSizeLimit(MIN_USAGE_LEDGER_MAX_BYTES, {
+        prepareSummary: prepareProviderUsageTrim,
+      }).kind).toBe("replaced");
+      clearProviderDailyUsageCacheForTests();
+      appendFileSync(usageLogPath(), batch("b" + round + "-"));
+      const scanner = spyOn(usageLedgerScannerModule, "scanUsageLedgerCooperatively");
+      try {
+        const result = await readProviderDailyUsage("a", ids, current);
+        expect(scanner).toHaveBeenCalledTimes(1);
+        expect(scanner.mock.calls[0]?.[0].startAtBytes).toBeGreaterThan(0);
+        expect(result.totals).toMatchObject({ requests: before + 100, totalTokens: (before + 100) * 10 });
+        expect(result.days[0]).toMatchObject(result.totals);
+      } finally { scanner.mockRestore(); }
+    }
+    const unrecognized = await readProviderDailyUsage("a", [], current);
+    expect(unrecognized.days[0]?.sources).toMatchObject([{ kind: "unknown", requests: 301 }]);
+  });
+
+  test("a same-size ledger rewrite answers from the committed snapshot and refreshes in the background", async () => {
+    const current = Date.now();
+    const entry = (provider: string, tokens: number) => JSON.stringify(row({ timestamp: current - 1000, admissionKind: "configured", apiKeyId: "key-one", provider, totalTokens: tokens })) + "\n";
+    clearProviderDailyUsageCacheForTests();
+    writeFileSync(usageLogPath(), entry("a", 10));
+    expect((await readProviderDailyUsage("a", ["key-one"], current)).days[0]?.totalTokens).toBe(10);
+    // Identical byte lengths with different content: the revision changes while the size
+    // stays put, so the append fast path cannot apply and a full rescan would be required.
+    await new Promise(resolve => setTimeout(resolve, 10));
+    writeFileSync(usageLogPath(), entry("a", 60));
+    expect((await readProviderDailyUsage("a", ["key-one"], current)).days[0]?.totalTokens).toBe(10);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      if ((await readProviderDailyUsage("a", ["key-one"], current)).days[0]?.totalTokens === 60) return;
+    }
+    throw new Error("background rebuild did not refresh the provider daily snapshot");
+  });
+
+  test("interactive provider usage serves the snapshot while an append scan is pending", async () => {
+    const current = Date.now();
+    const entry = (totalTokens: number) => JSON.stringify(row({
+      timestamp: current, provider: "a", totalTokens,
+    })) + "\n";
+    writeFileSync(usageLogPath(), entry(10));
+    expect((await readProviderDailyUsage("a", [], current)).totals.totalTokens).toBe(10);
+    appendFileSync(usageLogPath(), entry(20));
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const scan = usageLedgerScannerModule.scanUsageLedgerCooperatively;
+    const spy = spyOn(usageLedgerScannerModule, "scanUsageLedgerCooperatively").mockImplementation(async options => {
+      started.resolve();
+      await resume.promise;
+      return scan(options);
+    });
+    const background = refreshProviderUsageSnapshot();
+    try {
+      await started.promise;
+      expect((await readProviderDailyUsage("a", [], current, "snapshot")).totals.totalTokens).toBe(10);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      resume.resolve();
+      try { await background; } finally { spy.mockRestore(); }
+    }
+    expect((await readProviderDailyUsage("a", [], current, "snapshot")).totals.totalTokens).toBe(30);
   });
 
   test("concurrent cache misses singleflight only within the same configured-id key", async () => {

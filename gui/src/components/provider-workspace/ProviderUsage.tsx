@@ -9,9 +9,11 @@ import { formatRequestCount, formatTokenCount, formatCostUsd } from "../../provi
 import type { ProviderQuotaReportView } from "../../provider-workspace/report";
 import type { AccountQuotaReading, ProviderUsageTotals, ProviderModelUsageRow } from "./types";
 import ProviderCurrentQuota from "./ProviderCurrentQuota";
+import ProviderDailyUsage from "./ProviderDailyUsage";
 
-export default function ProviderUsage({ item, usageTotals, quotaReport, currentQuotaReading, quotaIdentity, modelUsage, onRefreshQuota }: {
+export default function ProviderUsage({ item, apiBase, usageTotals, quotaReport, currentQuotaReading, quotaIdentity, modelUsage, onRefreshQuota }: {
   item: WorkspaceItem;
+  apiBase?: string;
   usageTotals?: ProviderUsageTotals;
   quotaReport?: ProviderQuotaReportView;
   currentQuotaReading?: AccountQuotaReading;
@@ -70,6 +72,7 @@ export default function ProviderUsage({ item, usageTotals, quotaReport, currentQ
         )}
       </div>
 
+      {apiBase && <ProviderDailyUsage apiBase={apiBase} provider={item.name} />}
       {sortedModels.length > 0 && (
         <div className="pws-usage-block">
           <h3 className="pws-section-title">{t("pws.modelBreakdown")}</h3>

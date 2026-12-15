@@ -1391,6 +1391,14 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
   // API Keys management
   // ---------------------------------------------------------------------------
   if (url.pathname === "/api/keys" && req.method === "GET") {
+    const providerUsage = (url.searchParams.get("providerUsage") ?? "").trim();
+    if (providerUsage) {
+      if (!hasOwnProvider(config.providers, providerUsage)) return jsonResponse({ error: "unknown provider" }, 404);
+      const usageKeys = config.apiKeys ?? [];
+      const { readProviderDailyUsage } = await import("./provider-daily-usage");
+      const result = await readProviderDailyUsage(providerUsage, usageKeys.map(key => key.id), Date.now(), "snapshot");
+      return jsonResponse({ ...result, keys: usageKeys.map(({ id, name }) => ({ id, name })) }, 200);
+    }
     if (removeExpiredApiKeyRotations(config)) {
       saveConfigPreservingClaudeCode(config);
       reconcileLiveStateStores();
