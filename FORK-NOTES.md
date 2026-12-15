@@ -17,12 +17,19 @@ one of them against this list before treating it as a regression:
 
 | file | why it fails here |
 | --- | --- |
-| `tests/responses/responses-combo-exhausted-error.test.ts`, `responses-combo-unavailable-cause`, `responses-combo-run-turn-classified-failure`, `combo-replay-refusal-attribution`, `responses-compaction-preturn-429-fallback`, `responses-anthropic-thinking-signature-recovery`; `tests/adapters/anthropic/anthropic-combo-account-cooldown`, `anthropic-pool-usage-limit`; `tests/providers/github-copilot/github-copilot-auto-runtime` | on the Responses wire a Combo whose rows all failed for a channel-shaped reason answers `503 combo_unavailable`, not the last row's 429, 402 or 401 |
-| `tests/codex-integration/combos.test.ts`, `combo-cooldown-reprobe`, `combo-last-resort`, `catalog-zero-credit-picker` | a cooling or quota-spent row is demoted, not excluded, so it is still tried when nothing better is left |
+| `tests/responses/responses-combo-exhausted-error.test.ts`, `responses-combo-unavailable-cause`, `responses-combo-run-turn-classified-failure`, `combo-replay-refusal-attribution`, `responses-compaction-preturn-429-fallback`, `responses-anthropic-thinking-signature-recovery`; `tests/adapters/anthropic/anthropic-combo-account-cooldown`, `anthropic-pool-usage-limit`; `tests/providers/github-copilot/github-copilot-auto-runtime`; `tests/server/server-combo-cooldown-recording`, `server-combo-cooldown-fallback`, `server-combo-failover-e2e`, `server-combo-main-account-cooldown`, `server-combo-required-tool-contract`, `server-xai-oauth-401-replay`, `combo-model-denied`; `tests/responses/responses-send-budget-counts` | on the Responses wire a Combo whose rows all failed for a channel-shaped reason answers `503 combo_unavailable`, not the last row's 429, 402 or 401 |
+| `tests/codex-integration/combos.test.ts`, `combo-cooldown-reprobe`, `catalog-zero-credit-picker`; `tests/server/agent-task-recovery-combo`, `combo-loopback-metered-consent` (3 cases), `server-combo-tool-loop-continuation`; `tests/responses/responses-context-overflow` | a cooling or quota-spent row is demoted, not excluded, so it is still tried when nothing better is left. A metered row without consent is still never sent to |
 | `tests/responses/responses-compaction-override.test.ts` | a spent API key is skipped for the rest of the pass, and the fixture gives both rows the same key |
-| `tests/responses/droid-reasoning-defaults.test.ts` | the third failure in a row parks the provider for two minutes, and the fixture reuses one failing provider |
+| `tests/responses/droid-reasoning-defaults.test.ts`; `tests/web-search/web-search-local-deadline-provenance` | repeated failures park a provider for every Combo, and the fixtures reuse one failing provider across rows or cases; a Combo child also has a first-output deadline |
+| `tests/responses/responses-pool-overload-failover.test.ts`, `ws-pre-output-refusal`, `ws-ambiguous-resend`, `ws-upstream`, `ws-upstream-reuse` | a refusal or a dead socket before any output is held and sent again by default, on the same account first |
+| `tests/responses/ws-native-steering.test.ts`, `ws-native-injection`, `ws-steering-completion` | for a client that does not steer, `response.created` is held until the first content, and these fixtures wait for it |
+| `tests/responses/stalled-reader-memory.test.ts` | the repetition guard reads one chunk ahead in a Combo, and it cuts the fixture's repeated output |
+| `tests/server/server-auth.test.ts` (one case) | an SSE response opens with an `: upstream activity` comment |
 | `tests/adapters/google/gemini-4-argon-antigravity.test.ts`, `gemini-web-search`, `google-antigravity-wire`, `gemini-37-flash-migration`, `antigravity-account-roster`; `tests/responses/protocol-argon-thought-boundary`; `tests/codex-integration/codex-catalog` (one case) | the fork's Antigravity model roster and wire ids |
 | `tests/responses/responses-core-modules.test.ts` (line limit), `tests/ci-workflows/*` (docs parity, release line, file-size ratchet) | the fork's README, release naming and file sizes |
+
+Run the suite with `OCX_CAPACITY_LADDER=0`. With the paced ladder on (up to 90 s a turn) more fixtures time out,
+and one timed-out case can take the rest of its file with it.
 
 Environment-only failures unrelated to this fork (they fail on a pristine checkout of the upstream base too):
 `tests/server/management-provider-validation.test.ts` and
