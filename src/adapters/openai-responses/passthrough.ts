@@ -28,8 +28,10 @@ import { repairLegacyDottedToolCallNames } from "../../responses/legacy-dotted-t
 import { preparePlaintextV2AgentMessages } from "../../responses/plaintext-v2-agent-messages";
 import { isMetaAiResponsesDestination, rewriteMuseToolNamesForUpstream } from "../../responses/muse-tool-name-alias";
 import { conversationKeyFromHeaders, threadAffinityResetActive } from "../../server/ws-thread-transport";
-import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL } from "../../codex/catalog/native-models";
+import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL, NATIVE_GPT63_ASTRA_MODEL } from "../../codex/catalog/native-models";
 import { buildResponsesTransport } from "./transport";
+import { isOfficialFlexModel } from "../../providers/openai-flex";
+import { isOfficialOpenAiResponsesDestination } from "../../providers/openai-tiers-destination";
 export { FORWARD_HEADERS } from "./transport";
 import { normalizeResponsesCodeMode } from "../responses-code-mode";
 import { injectXaiResponsesXSearch, normalizeXaiResponsesWebSearch } from "../xai-web-search";
@@ -56,6 +58,7 @@ import { applyTierDecisionToResponsesBody, normalizeCanonicalForwardContinuation
 import { normalizeImageGenClientTools, preferConfiguredHostedTools } from "./image-gen";
 import { stripMuseSparkUnsupportedWebSearchFields, stripOpenAiOnlyWebSearchFields } from "./web-search";
 import { observeOutbound } from "../../usage/cache-diagnostic";
+import { configurationUpdateReasoningLog, extractLatestConfigurationUpdateEffort } from "../../server/responses/configuration-update-effort";
 
 import { normalizeMuseToolCatalog } from "./muse-tool-catalog";
 import { normalizeMuseToolChoice } from "./muse-tool-choice";
@@ -500,10 +503,10 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       }
       if (isCanonicalOpenAiForwardProvider(provider)) {
         if (parsed._anthropicInbound === true && !parsed._compactionRequest && isPlainObject(finalBody)
-          && (finalBody.model === NATIVE_GPT62_SOL_MODEL || finalBody.model === NATIVE_GPT62_ASTRA_MODEL)
+          && (finalBody.model === NATIVE_GPT62_SOL_MODEL || finalBody.model === NATIVE_GPT62_ASTRA_MODEL || finalBody.model === NATIVE_GPT63_ASTRA_MODEL)
           && typeof finalBody.instructions === "string" && finalBody.instructions.length > 0
           && Array.isArray(finalBody.input)) {
-          // GPT-6.2 can reuse the Claude system prompt when it is part of the input prefix.
+          // GPT-6.2 and GPT-6.3 can reuse the Claude system prompt when it is part of the input prefix.
           const { instructions, input, ...rest } = finalBody;
           finalBody = {
             ...rest,
@@ -567,6 +570,20 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         && wireBody.instructions !== undefined) {
         throw new ContinuationReplayRequiredError();
       }
+      if (tierLog?.outcome.wireKind === "service-tier" && tierLog.outcome.wireValue === "flex"
+        && isPlainObject(wireBody) && wireBody.service_tier === "flex" && typeof wireBody.model === "string"
+        && isOfficialFlexModel(wireBody.model) && (provider.authMode ?? "key") === "key"
+        && isOfficialOpenAiResponsesDestination(provider)) {
+        tierLog.outcome.firstPartyOpenAiFlexModel = wireBody.model;
+      }
+      const configUpdateEffort = isOpenAiOperatedResponsesDestination(provider)
+        ? extractLatestConfigurationUpdateEffort(wireBody)
+        : undefined;
+      const outboundPreviousResponseId = isPlainObject(wireBody)
+        && typeof wireBody.previous_response_id === "string"
+        && wireBody.previous_response_id.trim()
+        ? wireBody.previous_response_id.trim()
+        : undefined;
       const body = JSON.stringify(wireBody);
       const releaseBodyObservation = translatorBudget.observeExternallyCapped(
         "passthrough_serialization",
@@ -579,6 +596,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         body,
         hostedToolSubstitutions,
         ...(isPlainObject(wireBody) && typeof wireBody.model === "string" ? { outboundModelId: wireBody.model } : {}),
+        ...(outboundPreviousResponseId ? { outboundPreviousResponseId } : {}),
         ...(isPlainObject(wireBody) && isPlainObject(wireBody.access_programs)
           && wireBody.access_programs.cyber === "daybreak_blue" ? { outboundDaybreakBlue: true as const } : {}),
         releaseBodyObservation,
@@ -589,6 +607,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         ...(plaintextV2AgentMessageToolNames ? { plaintextV2AgentMessageToolNames } : {}),
         ...(plaintextV2AgentMessageAliasedToolNames ? { plaintextV2AgentMessageAliasedToolNames } : {}),
         ...(convertedMuseToolNameAliases ? { convertedMuseToolNameAliases } : {}),
+        ...(configUpdateEffort ? { reasoningLog: configurationUpdateReasoningLog(configUpdateEffort) } : {}),
         ...(tierLog ? { tierLog } : {}),
       };
     },
