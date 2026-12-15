@@ -293,6 +293,8 @@ export interface HandleResponsesOptions {
   callerDirectAuth?: CallerDirectAuth | null;
   /** Internal recursion guard; callers outside this module must not set it. */
   comboAttempt?: boolean;
+  /** Another target of this Combo can still take the turn, so this one hops instead of waiting. */
+  comboHasNextTarget?: boolean;
   /** Explicit speeds the selected Combo target permits for this concrete attempt. */
   comboSpeedTiers?: readonly OcxComboSpeedTier[];
   /**

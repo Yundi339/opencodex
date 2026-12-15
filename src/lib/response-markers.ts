@@ -18,10 +18,14 @@ import {
   clientWireOf,
   markClientWire,
 } from "../server/inference/client-wire";
+import { carryProxyError } from "./client-error-body";
 import { carrySseResponseMarkers } from "../server/sse-response-markers";
 import { carryCodexWsMarkers } from "../server/responses/codex-ws-wire";
+import { carryProviderResponseProvenance } from "../providers/request-pacing";
+import { carryResponseToolOwnership } from "../server/responses/response-tool-ownership";
 import { carryNativeControlMarker } from "../server/responses/native-response-control";
 import {
+  carryObservedReplayRefusal,
   carryReplayRefusal,
   isNonReplayableResponse,
   markResponseNonReplayable,
@@ -33,8 +37,12 @@ export function carryResponseMarkers<T extends Response>(source: Response, rewra
   const wireLog = clientWireLogOf(source);
   if (wireLog) attachClientWireLog(rewrapped, wireLog);
   if (isNonReplayableResponse(source)) markResponseNonReplayable(rewrapped);
+  carryProxyError(source, rewrapped);
   carrySseResponseMarkers(source, rewrapped);
   carryCodexWsMarkers(source, rewrapped);
   carryNativeControlMarker(source, rewrapped);
+  carryProviderResponseProvenance(source, rewrapped);
+  carryResponseToolOwnership(source, rewrapped);
+  carryObservedReplayRefusal(source, rewrapped);
   return carryReplayRefusal(source, rewrapped);
 }

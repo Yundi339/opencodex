@@ -53,6 +53,7 @@ export const RESPONSES_CORE_MODULES = [
   "combo-selection-keepalive.ts",
   "deferred-send-reporter.ts",
   "combo-admission-snapshot.ts",
+  "combo-degenerate-output.ts",
   "combo-requested-effort.ts",
   "core-combo-native.ts",
   // Reached from core-combo.ts: tool-loop continuations stay on the lane's previous target (#7298).

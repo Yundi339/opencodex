@@ -45,9 +45,6 @@ const PRE_OUTPUT_CONTROL_EVENTS = new Set([
   "response.in_progress",
   "response.queued",
   "response.heartbeat",
-  "response.metadata",
-  "codex.rate_limits",
-  "codex.response.metadata",
 ]);
 
 const PRE_OUTPUT_EVENT_FIELDS = new Set([
@@ -183,6 +180,7 @@ function snapshotMetadataIsSafe(snapshot: Record<string, unknown>): boolean {
 // target that declined before any output (#8107) final for the whole combo. Every other unknown
 // type still commits.
 const CODEX_METADATA_CONTROL_EVENTS = new Set([
+  "response.metadata",
   "codex.rate_limits",
   "codex.response.metadata",
 ]);

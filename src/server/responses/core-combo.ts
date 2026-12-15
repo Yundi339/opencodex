@@ -6,7 +6,7 @@ import { comboLogLabel, comboTargetLogLabel } from "../../combos/resolve";
 import { targetSpeedTiersForCombo } from "../../combos/speed";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
 import { carryLocalFailureState, projectLocalModelRefusalLog, upstreamErrorIsLocal } from "../request-log-failure-detail";
-import { carryProxyErrorContext, hasProxyErrorMessage, isPausedTurn, isProxyQuotaExhaustion, markProxyError, rememberPausedTurn } from "../../lib/client-error-body";
+import { carryProxyErrorContext, hasProxyErrorMessage, isPausedTurn, isProxyError, isProxyQuotaExhaustion, markProxyError, rememberPausedTurn } from "../../lib/client-error-body";
 import { isXaiPrivacyModeRefusal } from "../../providers/xai-privacy-mode";
 import { classifyUpstreamCondition } from "../../lib/upstream-condition";
 import { effectiveAzureOutputBudget } from "../../adapters/azure";
@@ -211,7 +211,8 @@ const COMBO_CHANNEL_FAILURE_STATUSES = new Set([0, 401, 402, 403, 404, 408, 409,
 function summarizeLadderExhaustion(
   attempts: readonly { provider: string; status: number }[],
 ): string | undefined {
-  if (attempts.length === 0) return undefined;
+  // One attempt has nothing to summarize: its own status and body say more.
+  if (attempts.length < 2) return undefined;
   // A credential or entitlement verdict is the operator's to fix, and it is the one thing the
   // envelope must not hide: a ladder whose every attempt came back 401/403 answers with its own
   // status and body so the surface (and the person reading it) sees the auth failure, not a
@@ -831,10 +832,14 @@ export async function executeComboResponses(
   let refusalHops = 0;
   const siteKeyOf = (providerName: string): string =>
     comboProviderSiteKey(config.providers[providerName]?.baseUrl) ?? providerName;
+  // A spent plan or a missing subscription belongs to the credential, so two accounts at one relay
+  // are judged apart; a rate limit is the host's and stays site-wide.
+  const accountKeyOf = (providerName: string): string =>
+    `${siteKeyOf(providerName)}\0${config.providers[providerName]?.apiKey ?? providerName}`;
   const passEligible = (target: (typeof combo.targets)[number]): boolean =>
     targetEligible(target)
     && !hotSites.has(siteKeyOf(target.provider))
-    && !quotaHoldSites.has(siteKeyOf(target.provider));
+    && !quotaHoldSites.has(accountKeyOf(target.provider));
   const describeComboGates = (attempted: ReadonlySet<string>): string => {
     const now = Date.now();
     return combo.targets.map(target => {
@@ -851,7 +856,7 @@ export async function executeComboResponses(
       if (panelProviderHopeless(target.provider, now)) reasons.push("panel-hopeless");
       if (comboTargetDeferred(comboId, target, now)) reasons.push("stuck-deferred");
       if (hotSites.has(siteKeyOf(target.provider))) reasons.push("site-rate-limited");
-      if (quotaHoldSites.has(siteKeyOf(target.provider))) reasons.push("site-quota-exhausted");
+      if (quotaHoldSites.has(accountKeyOf(target.provider))) reasons.push("site-quota-exhausted");
       if (!payloadEligible(target)) reasons.push("payload-ineligible");
       if (!reasoningReplayEligible(target)) reasons.push("replay-incompatible");
       return `${target.provider}${reasons.length > 0 ? `[${reasons.join("+")}]` : "[open]"}`;
@@ -893,7 +898,7 @@ export async function executeComboResponses(
       Math.max(budgetLeftMs - COMBO_MIN_ATTEMPT_MS, 250),
     );
     console.warn(
-      `[combo] ${comboId}: every target answered rate-limit/5xx; pausing ${delayMs}ms before retry pass ${limitedRetryPasses + 1}/${COMBO_LIMITED_RETRY_PASSES}`,
+      `[combo] ${comboLogLabel(config, comboId)}: every target answered rate-limit/5xx; pausing ${delayMs}ms before retry pass ${limitedRetryPasses + 1}/${COMBO_LIMITED_RETRY_PASSES}`,
     );
     try {
       await sleepWithAbort(delayMs, options.abortSignal);
@@ -1674,7 +1679,7 @@ export async function executeComboResponses(
           );
           if (hold) {
             console.warn(
-              `[combo] ${comboId}: ${selectedTarget.provider} parked ${Math.round((hold.until - Date.now()) / 60000)}min (capacity rung #${hold.escalations}, committed forward stream)`,
+              `[combo] ${comboLogLabel(config, comboId)}: ${selectedTarget.provider} parked ${Math.round((hold.until - Date.now()) / 60000)}min (capacity rung #${hold.escalations}, committed forward stream)`,
             );
           }
         }
@@ -1731,6 +1736,11 @@ export async function executeComboResponses(
           && targetEligible(target)
           && !isComboTargetInCooldown(comboId, target),
         );
+      const comboHasNextTarget = combo.targets.some(target =>
+        targetKey(target) !== targetKey(pick!.target)
+        && !pick!.attempted.includes(targetKey(target))
+        && targetEligible(target)
+        && !isComboTargetInCooldown(comboId, target));
       const comboSpeedTiers = targetSpeedTiersForCombo(combo.targets, pick.target, targetRoute.credentialDomainRewrite);
       const nativeChild = protocolLanes?.nativeChild(
         pick.target, targetRoute, targetSendBudget, turnEffort, jevEffortApplies, comboSpeedTiers,
@@ -1797,6 +1807,7 @@ export async function executeComboResponses(
         abortSignal: attemptAbort.signal,
         sendBudget: targetSendBudget,
         comboAttempt: true,
+        comboHasNextTarget,
         comboSpeedTiers,
         comboChildRoute: childRoute,
         comboVisionSidecar,
@@ -1886,13 +1897,8 @@ export async function executeComboResponses(
       const eagerRelay = isEagerRelaySseResponse(response);
       let preflight;
       let zeroOutputTimedOut = false;
-      const comboFailureFrame = (payload: unknown): boolean => {
-        if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-        const type = (payload as { type?: unknown }).type;
-        return type === "error" || type === "response.failed" || type === "response.incomplete";
-      };
       try {
-        preflight = await preflightComboStreamResponse(response, childLog, comboFailureFrame, {
+        preflight = await preflightComboStreamResponse(response, childLog, undefined, {
           signal: options.abortSignal,
           requiredToolPrelude: childLog.providerAdapter === "openai-responses" && requiredToolContractOf(rawBody) !== undefined,
           degeneratePrelude: true,
@@ -2123,7 +2129,7 @@ export async function executeComboResponses(
       });
     if (failure.nonReplayable && baseDecision === "hop") {
       console.warn(
-        `[combo] ${comboId}: ${targetKey(pick.target)} refused a replay after an ambiguous reset; continuing the ladder (${refusalHops}/${COMBO_REFUSAL_HOPS})`,
+        `[combo] ${comboLogLabel(config, comboId)}: ${comboTargetLogLabel(config, comboId, pick.target)} refused a replay after an ambiguous reset; continuing the ladder (${refusalHops}/${COMBO_REFUSAL_HOPS})`,
       );
     }
     // An ambiguous send whose one replacement is already spent may have run the turn, so no later
@@ -2145,11 +2151,14 @@ export async function executeComboResponses(
       (/usage_limit|insufficient_quota|insufficient_balance|套餐|weekly limit|weekly usage limit|subscription[_ ]?not[_ ]?found|no active subscription|subscription (?:is )?(?:missing|expired|inactive|unpaid)/i.test(failureMessage)
         && !/rate.?limit/i.test(failureMessage))
       || /upstream (?:access forbidden|authentication failed)|contact administrator/i.test(failureMessage);
-    if (providerLevelVerdict) {
-      if (!quotaHoldSites.has(failedSite)) {
-        quotaHoldSites.add(failedSite);
+    // A signed-in account has separate windows per model and its own pool bookkeeping, so one spent
+    // window says nothing about its sibling rows. A relay key has one balance for everything.
+    const failedAuthMode = config.providers[pick.target.provider]?.authMode;
+    if (providerLevelVerdict && failedAuthMode !== "oauth" && failedAuthMode !== "forward") {
+      if (!quotaHoldSites.has(accountKeyOf(pick.target.provider))) {
+        quotaHoldSites.add(accountKeyOf(pick.target.provider));
         console.warn(
-          `[combo] ${comboId}: ${failedSite} reports a provider-level verdict (${failureMessage.slice(0, 80)}); skipping its remaining rows`,
+          `[combo] ${comboLogLabel(config, comboId)}: ${failedSite} reports a provider-level verdict; skipping its remaining rows`,
         );
       }
     }
@@ -2159,7 +2168,7 @@ export async function executeComboResponses(
       if (hits >= COMBO_SITE_LIMIT_HITS && !hotSites.has(failedSite)) {
         hotSites.add(failedSite);
         console.warn(
-          `[combo] ${comboId}: ${failedSite} answered ${hits} limiter verdicts in this pass; skipping its remaining rows until the retry pass`,
+          `[combo] ${comboLogLabel(config, comboId)}: ${failedSite} answered ${hits} limiter verdicts in this pass; skipping its remaining rows until the retry pass`,
         );
       }
     } else {
@@ -2407,7 +2416,7 @@ export async function executeComboResponses(
       });
       if (parkedLastResort) {
         console.warn(
-          `[combo] ${comboId}: nothing else is eligible; trying the capacity-parked ${targetKey(parkedLastResort.target)} as a last resort`,
+          `[combo] ${comboLogLabel(config, comboId)}: nothing else is eligible; trying the capacity-parked ${comboTargetLogLabel(config, comboId, parkedLastResort.target)} as a last resort`,
         );
         pick = parkedLastResort;
         continue;
@@ -2442,17 +2451,21 @@ export async function executeComboResponses(
   }
   // Only a bare channel failure is summarized. A verdict the ladder retained on purpose (context,
   // privacy, tool choice, zero output) and a quota-only combo's own refusal keep their words.
-  const bareChannelFailure = !combo.quotaOnlyFallback && (failure === lastFailure || failure === quotaFailure);
+  // The rewrite answers the Codex client's resend rules, so it is limited to its wire: a Claude or
+  // Chat client reads the provider's own error type and applies its own policy. A refusal this
+  // proxy wrote itself also stays as written.
+  const bareChannelFailure = !combo.quotaOnlyFallback && (options.inboundWire ?? "responses") === "responses"
+    && !isProxyError(failure) && (failure === lastFailure || failure === quotaFailure);
   if (lastFailure && bareChannelFailure) {
     console.warn(
-      `[combo] ${comboId}: ladder stopped (${ladderStopReason ?? "exhausted"}) after ${logCtx.attempts?.length ?? 0} attempt(s), returning ${lastFailure.status}; gates: ${describeComboGates(lastAttempted)}`,
+      `[combo] ${comboLogLabel(config, comboId)}: ladder stopped (${ladderStopReason ?? "exhausted"}) after ${logCtx.attempts?.length ?? 0} attempt(s), returning ${lastFailure.status}; gates: ${describeComboGates(lastAttempted)}`,
     );
     // A whole-fleet failure deserves one honest sentence instead of "last status: 429": the summary
     // names every channel that refused, and the 429-shaped ones stop driving the client's retry loop.
     const exhaustion = summarizeLadderExhaustion(logCtx.attempts ?? []);
     if (exhaustion) {
       console.warn(
-        `[combo] ${comboId}: every channel failed for a channel-shaped reason (${exhaustion}); returning combo_unavailable`,
+        `[combo] ${comboLogLabel(config, comboId)}: every channel failed for a channel-shaped reason (${exhaustion}); returning combo_unavailable`,
       );
       return comboUnavailableResponse(
         `No combo target could serve this turn - every channel failed (${exhaustion}).`,
@@ -2467,7 +2480,7 @@ export async function executeComboResponses(
   // then, and the next row gets the turn.
   if (lastFailure && bareChannelFailure && lastFailure.status === 429) {
     console.warn(
-      `[combo] ${comboId}: ladder stopped (${ladderStopReason ?? "exhausted"}) on a 429 - answering combo_unavailable instead of a raw rate-limit`,
+      `[combo] ${comboLogLabel(config, comboId)}: ladder stopped (${ladderStopReason ?? "exhausted"}) on a 429 - answering combo_unavailable instead of a raw rate-limit`,
     );
     return comboUnavailableResponse(
       "No combo target could serve this turn - every remaining channel answered rate-limit or refused the send.",

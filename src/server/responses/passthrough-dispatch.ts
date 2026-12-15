@@ -175,13 +175,11 @@ import {
   isEncryptedFunctionOutputRejection,
   isSelfIdentifiedOpaqueBlobRejection,
   isUnverifiableEncryptedContentMessage,
-  noteOpaqueBlobRejectedThread,
   retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
   outboundResponsesBodyCarriesEncryptedFunctionOutput,
   outboundResponsesBodyCarriesOpaqueBlob,
   prepareOpaqueBlobRecovery,
   resetStreamedOpaqueBlobLogContext,
-  shouldPreStripOpaqueBlob,
   consoleGoUploadRejectionBody,
   CONSOLE_GO_UPLOAD_RETRY_DELAY_MS,
   refusedReasoningEffortDowngrade, withRawBodyReasoningEffort,
@@ -210,6 +208,7 @@ import { guardPassthroughCompletion, isResetReplacementStream, parseOutboundRequ
 export interface PassthroughAdapterHandoff { kind: "adapter-handoff" }
 import { withResponseAttestation } from "../../lib/response-attestation";
 import { guardNativeDegenerateOutput } from "./combo-degenerate-output";
+import { carryResponseMarkers } from "../../lib/response-markers";
 import { conversationKeyFromHeaders, noteThreadSlowHeaders } from "../ws-thread-transport";
 
 /**
@@ -308,14 +307,23 @@ function rateLimitAbsorbDelays(provider: OcxProviderConfig): readonly number[] |
  * Scoped to the canonical forward row, whose backend sheds load before running the turn. The
  * ladder's sends are additional to the send budget and unlock only on 502/503/504, a 429, or a
  * decline stated inside a 200 before any content; the turn-replay gate still has the last word.
+ * A pool account's 429 belongs to the account failover, which has a sibling to ask right away.
  */
-function capacityRetryOptions(providerName: string | undefined, provider: OcxProviderConfig) {
+function capacityRetryOptions(
+  providerName: string | undefined,
+  provider: OcxProviderConfig,
+  authCtx: ResponsesAdmissionState["authCtx"],
+  comboHasNextTarget: boolean | undefined,
+) {
+  // Another target can take the turn now, so waiting here only delays the hop. The last one waits.
+  if (comboHasNextTarget === true) return {};
   const canonical = isCanonicalOpenAiForwardProvider(provider);
   return {
     retrySlowCapacity: canonical,
     retryCapacityDeferralsMs: capacityAbsorbDelays(providerName, provider),
-    retryRateLimitDeferralsMs: rateLimitAbsorbDelays(provider),
+    retryRateLimitDeferralsMs: usesCodexForwardPoolAuth(authCtx, provider) ? undefined : rateLimitAbsorbDelays(provider),
     retrySsePreludeDecline: canonical,
+    carryResponseMarkers,
   };
 }
 
@@ -518,12 +526,6 @@ export async function preparePassthroughExchange(
     // adapter has applied destination-specific injection and normalization. Client-executed tool
     // authority remains bounded to the caller-owned catalog above.
     const providerExecutedCallTypes = new Set<ProviderExecutedCallType>();
-    // A conversation the origin has already refused for opaque state sends the stripped body on
-    // its FIRST send from then on, instead of paying the refusal and the rebuild on every turn.
-    // The recovery below is what makes the strip correct; doing it a turn early only removes a
-    // send the origin was going to reject, which is also one fewer physical send for a shed
-    // verdict to land on.
-    if (shouldPreStripOpaqueBlob(logCtx.conversationId)) prepareOpaqueBlobRecovery(parsed);
     let request: Awaited<ReturnType<typeof transportState.adapter.buildRequest>>;
     try {
       request = await transportState.adapter.buildRequest(parsed, {
@@ -1215,7 +1217,7 @@ export async function preparePassthroughExchange(
           // gpt-6-sol turn whose first send came back 503 "Our servers are currently overloaded"
           // went straight to the client as a capacity error (measured 2026-09-24 13:27, three in a
           // row, sendCount=1) while the same provider on the recovery legs retried.
-          ...capacityRetryOptions(route.providerName, route.provider),
+          ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget),
           onCapacityWait: waitMs => { absorbedWaitMs += waitMs; },
           // The OpenCode Go destination stalls-then-drops inference sends (ambiguous
           // pre-header resets surfacing as refused 429s); its subscription traffic is
@@ -1315,7 +1317,7 @@ export async function preparePassthroughExchange(
           attempts: remainingTransientSendBudget(transientSendAttempts()),
           overloadBackoff: overloadBackoff(),
           reserveRetrySpend, retryFrom, onSendsConsumed: accounting.report, claimAmbiguousResend: claimPreHeaderResend,
-          ...capacityRetryOptions(route.providerName, route.provider) },
+          ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget) },
       );
     };
     const rebuildAndRefetch = async (
@@ -1411,7 +1413,7 @@ export async function preparePassthroughExchange(
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
             overloadBackoff: overloadBackoff(),
             reserveRetrySpend, retryFrom: reserveRetrySpend() ? preserveFailureResponse : undefined, onSendsConsumed: recoveryAccounting.report,
-            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider) },
+            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget) },
         );
       } catch (err) {
         return { failed: transportFailureResponse(err, replay) };
@@ -1791,7 +1793,7 @@ export async function preparePassthroughExchange(
           },
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
             overloadBackoff: overloadBackoff(),
-            reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider) },
+            reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget) },
         );
       } catch (err) {
         return transportFailureResponse(err);
@@ -1911,7 +1913,6 @@ export async function preparePassthroughExchange(
       }, rebuildAndRefetch);
       if (opaqueBlobRecovery.kind === "failed") return opaqueBlobRecovery.response;
       if (opaqueBlobRecovery.kind === "recovered") {
-        noteOpaqueBlobRejectedThread(logCtx.conversationId);
         upstreamResponse = opaqueBlobRecovery.response;
         continue passthroughRecovery;
       }
@@ -1933,6 +1934,9 @@ export async function preparePassthroughExchange(
       const preflight = await preflightComboStreamResponse(upstreamResponse, preflightLog,
         payload => {
           if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+          // The retained-reasoning verdict goes first: it restores the 400 the stream lost, and the
+          // recovery below accepts a reasoning-only body at that status.
+          if (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, request.body, preflightLog)) return true;
           const type = (payload as { type?: unknown }).type;
           const decryptRejection = (type === "error" || type === "response.failed" || type === "response.incomplete")
             && (isSelfIdentifiedOpaqueBlobRejection(JSON.stringify(payload))
@@ -1941,7 +1945,7 @@ export async function preparePassthroughExchange(
           // intentionally understands only Responses error/message fields. Preserve only this
           // exact identity so the projected 502 can enter the existing single-shot recovery.
           if (decryptRejection) preflightLog.upstreamError = ENCRYPTED_FUNCTION_OUTPUT_REJECTION;
-          return decryptRejection || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamRejection(payload, parsed, request.body, preflightLog));
+          return decryptRejection;
         }, {
           allowMissingContentType: !recoveryContentType && upstreamRequestsStream,
           replayReadErrors: true,
@@ -1962,7 +1966,6 @@ export async function preparePassthroughExchange(
           }, rebuildAndRefetch);
           if (streamedOpaqueRecovery.kind === "failed") return streamedOpaqueRecovery.response;
           if (streamedOpaqueRecovery.kind === "recovered") {
-            noteOpaqueBlobRejectedThread(logCtx.conversationId);
             resetStreamedOpaqueBlobLogContext(logCtx);
             upstreamResponse = streamedOpaqueRecovery.response;
             continue passthroughRecovery;

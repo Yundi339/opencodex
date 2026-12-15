@@ -614,7 +614,11 @@ export function pickComboTarget(
     return demoted ? 1 : 0;
   };
   /** Same name the strategy branches below have always used: everything that may be picked. */
-  const eligible = (target: NormalizedComboTarget): boolean => rankOf(target) >= 0;
+  // The tier is settled before any strategy runs, so a weighted, random or least-used pick never
+  // lands on a cooling row while a healthy one exists.
+  const ranks = new Map(combo.targets.map(target => [targetKey(target), rankOf(target)] as const));
+  const bestAvailableRank = Math.min(...[...ranks.values()].filter(rank => rank >= 0));
+  const eligible = (target: NormalizedComboTarget): boolean => ranks.get(targetKey(target)) === bestAvailableRank;
 
   let targetIndex = -1;
   if (combo.strategy === "round-robin") {
@@ -694,7 +698,7 @@ export function pickComboTarget(
     let bestRank = Number.POSITIVE_INFINITY;
     for (let index = 0; index < combo.targets.length; index++) {
       const target = combo.targets[index]!;
-      const rank = rankOf(target);
+      const rank = ranks.get(targetKey(target)) ?? -1;
       if (rank < 0 || rank >= bestRank) continue;
       bestIndex = index;
       bestRank = rank;
@@ -712,7 +716,7 @@ export function pickComboTarget(
     attempted: [...excluded, targetKey(target)],
     writerGeneration,
     ...(cooldownReprobeTargets.size > 0 ? { cooldownReprobeTargets: Object.fromEntries(cooldownReprobeTargets) } : {}),
-    rank: rankOf(target),
+    rank: ranks.get(targetKey(target)),
   };
 }
 
@@ -854,9 +858,13 @@ export function advanceComboAfterFailure(
   // Without the policy the eligible set is unchanged and the pick is exactly as before.
   const defersLastResort = !combo?.quotaOnlyFallback && combo?.cooldownWaitPolicy === "before-last-resort"
     && combo.targets.some(target => !target.lastResort);
-  return pickComboTarget(config, pick.comboId, {
+  // The picker answers with a demoted row when nothing is healthy. An operator who configured a
+  // cooldown wait asked for something better first, so that case goes to the waiting selector too;
+  // it still falls back to the same demoted row when no wait can help.
+  const waitsForHealthy = !combo?.quotaOnlyFallback && (defersLastResort || (combo?.waitForCooldownMs ?? 0) > 0);
+  const next = pickComboTarget(config, pick.comboId, {
     exclude: pick.attempted,
-    preview: !recordFailure,
+    preview: !recordFailure || waitsForHealthy,
     now: options.now,
     quotaExhausted: options.quotaExhausted,
     cooldownReprobeTargets: pick.cooldownReprobeTargets
@@ -865,6 +873,7 @@ export function advanceComboAfterFailure(
     eligible: target => (options.eligible?.(target) ?? true)
       && (!defersLastResort || !target.lastResort),
   });
+  return waitsForHealthy && next && next.rank !== 0 ? null : next;
 }
 
 export async function pickComboTargetWithWait(

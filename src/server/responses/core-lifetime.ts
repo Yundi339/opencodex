@@ -1,3 +1,4 @@
+import { runTurnAdapterSseResponses } from "../sse-response-markers";
 import { carryProxyError } from "../../lib/client-error-body";
 import type { TranslatorBudget } from "../../lib/translator-budget";
 import {
@@ -26,7 +27,7 @@ import {
 // runTurn adapters own an event queue and perform their combo preflight before
 // bridging. A second byte-stream reader would reinterpret that transport's
 // already-committed event boundary and can replay custom adapter work.
-export const runTurnAdapterSseResponses = new WeakSet<Response>();
+export { runTurnAdapterSseResponses };
 
 
 // Whole-body policy for non-streaming upstream JSON responses (see the application/json
@@ -95,13 +96,7 @@ export function finalizeAccountLease(response: Response, release: () => void, on
         else controller.enqueue(next.value);
       } catch (error) { finish(); controller.error(error); }
     },
-    async cancel(reason) {
-      // Release the slot before awaiting the producer: one that holds its cancel must not keep the
-      // serving-account slot taken for as long as the hold lasts.
-      onCancel?.();
-      finish();
-      await reader.cancel(reason);
-    },
+    async cancel(reason) { onCancel?.(); try { await reader.cancel(reason); } finally { finish(); } },
   }, pacedQueuingStrategy(response.body)));
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   carryProxyError(response, wrapped);

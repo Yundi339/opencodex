@@ -617,7 +617,7 @@ export function coolComboTarget(
   if (parkWorthy) {
     const hold = noteProviderCapacityVerdict(target.provider, String(options?.message ?? "capacity").slice(0, 120), now);
     if (hold) {
-      console.warn(`[combo] ${comboId}: ${target.provider} parked ${Math.round((hold.until - now) / 60000)}min (capacity rung #${hold.escalations}, ${hold.reason})`);
+      console.warn(`[combo] ${target.provider} parked ${Math.round((hold.until - now) / 60000)}min (capacity rung #${hold.escalations})`);
     }
   } else if (((options?.status ?? 0) >= 500 || options?.status === 429)
     && !isLocalFenceMessage(options?.message)) {
@@ -625,7 +625,7 @@ export function coolComboTarget(
     // everyone. 5xx and rate limits are the shapes a dead or throttled channel shows.
     if (noteProviderFailure(target.provider, now)) {
       const hold = providerCapacityHolds.get(target.provider)!;
-      console.warn(`[combo] ${comboId}: ${target.provider} parked ${Math.round((hold.until - now) / 60000)}min (shared failure hold #${hold.escalations})`);
+      console.warn(`[combo] ${target.provider} parked ${Math.round((hold.until - now) / 60000)}min (shared failure hold #${hold.escalations})`);
     }
   }
   sweepExpiredOnWrite(now);
@@ -788,14 +788,25 @@ export function sweepExpiredComboTargetCooldowns(now = Date.now()): number {
 export function clearComboTargetCooldowns(comboId?: string, targetKeys?: Iterable<string>): void {
   if (comboId === undefined) {
     targetCooldowns.clearAllPersisted();
+    targetCircuits.clear();
+    targetStuckAt.clear();
+    providerCapacityHolds.clear();
+    providerFailureTimes.clear();
+    providerCapacityStreaks.clear();
+    providerCapacityHits.clear();
     liveComboTargets.clear();
     lastReconciledGeneration = 0;
     return;
   }
   const prefix = `${comboId}\0`;
   if (targetKeys !== undefined) {
-    targetCooldowns.clearPersisted([...targetKeys].map(key => `${prefix}${key}`));
+    const keys = [...targetKeys].map(key => `${prefix}${key}`);
+    for (const key of keys) { targetCircuits.delete(key); targetStuckAt.delete(key); }
+    targetCooldowns.clearPersisted(keys);
     return;
+  }
+  for (const state of [targetCircuits, targetStuckAt]) {
+    for (const key of state.keys()) if (key.startsWith(prefix)) state.delete(key);
   }
   targetCooldowns.clearPrefixPersisted(prefix);
 }

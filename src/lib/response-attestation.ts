@@ -315,7 +315,8 @@ export function withResponseAttestation(response: Response, options: ResponseAtt
         }
         const chunk = next.value!;
         try { controller.enqueue(chunk); } catch (error) { throw error; }
-        if (modelChecked && tierChecked && firstContentMs !== undefined) continue;
+        // Read on demand only: the consumer decides how fast a long answer is pulled in.
+        if (modelChecked && tierChecked && firstContentMs !== undefined) return;
         pending += decoder.decode(chunk, { stream: true });
         const split = sseSplit(pending);
         pending = split.rest;
@@ -344,10 +345,11 @@ export function withResponseAttestation(response: Response, options: ResponseAtt
             if (finding) report(options, finding);
           }
         }
+        return;
       }
     },
     cancel(reason) { settle("cancelled"); return reader.cancel(reason); },
-  });
+  }, { highWaterMark: 0 });
   return carryResponseMarkers(response, new Response(body, {
     status: response.status,
     statusText: response.statusText,

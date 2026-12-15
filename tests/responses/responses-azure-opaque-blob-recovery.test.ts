@@ -13,7 +13,6 @@ import {
   attemptOpaqueBlobRecovery,
   isSelfIdentifiedOpaqueBlobRejection,
   isUnverifiableEncryptedContentMessage,
-  clearOpaqueBlobPreStripForTests,
   shouldAttemptOpaqueBlobRecovery,
   type OpaqueBlobRecoveryGuard,
 } from "../../src/server/responses/core-opaque-recovery";
@@ -74,9 +73,6 @@ beforeEach(() => {
   releaseSpendHome = acquireOwnedSpendHome();
   clearReasoningReplayCacheForTests();
   resetThoughtSignatureReplayForTests();
-  // The pre-strip memo is keyed by conversation and survives a test on purpose; without this the
-  // next case's first send would already be stripped and never see its own rejection.
-  clearOpaqueBlobPreStripForTests();
 });
 
 afterEach(() => {
@@ -85,7 +81,6 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   clearReasoningReplayCacheForTests();
   resetThoughtSignatureReplayForTests();
-  clearOpaqueBlobPreStripForTests();
   if (originalOpenCodexHome === undefined) delete process.env.OPENCODEX_HOME;
   else process.env.OPENCODEX_HOME = originalOpenCodexHome;
   removeTreeWithRetry(testDir);
@@ -206,7 +201,6 @@ describe("the recovery gate follows the adapter's declared Responses contract", 
     expect(shouldAttemptOpaqueBlobRecovery({ ...azure, status: 429, errorBody: RATE_LIMITED })).toBe(false);
     expect(shouldAttemptOpaqueBlobRecovery({ ...azure, status: 502 })).toBe(true);
     expect(shouldAttemptOpaqueBlobRecovery({ ...azure, status: 502, errorBody: UNRELATED_400 })).toBe(false);
-    for (const status of [500, 503]) {
     for (const status of [500, 503]) {
       expect({ status, recovers: shouldAttemptOpaqueBlobRecovery({ ...azure, status }) })
         .toEqual({ status, recovers: false });

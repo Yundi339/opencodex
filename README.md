@@ -59,13 +59,26 @@ bun test/update-install-spec-selftest.ts
 
 ## What this fork adds
 
-Everything else is upstream opencodex, including its own retry, replay and Combo behaviour.
+Everything else is upstream opencodex.
 
 - **A conversation that keeps getting refused is routed differently.** After an overload answer, the
   proxy drops that conversation's routing hints (`x-codex-window-id`, `x-codex-turn-state`) so the
   backend places it again. After six overload answers in ten minutes the conversation uses HTTP
   instead of WebSocket for 30 minutes, then 1 hour, then 2 hours on repeats. Other conversations are
   not affected, and the routing reset survives a restart.
+- **An overloaded official backend is waited out, not reported.** A refusal that arrives before any
+  output is sent again after 1.5 and 4 seconds, then after 5, 12, 25 and 45 seconds. This also covers a
+  refusal hidden inside a `200` stream and a WebSocket that closed without output. Nothing is sent again
+  once output has started, or when the backend says the turn must not be replayed.
+- **A lane that keeps closing is rested.** After repeated WebSocket closes without an answer, official
+  traffic uses HTTP for a while and then tries WebSocket again.
+- **A Combo keeps walking.** One silent or refused target no longer ends the turn. A provider that stays
+  overloaded is parked for 10 minutes up to 24 hours, a target that answers a probe wrongly for 30
+  minutes, and a whole-ladder failure answers `503` with `Retry-After` so Codex tries again.
+- **Repeated output is caught.** A reply that loops on the same text or the same tool call is stopped,
+  and the target that produced it is moved back for two minutes.
+- **Silent substitutions are recorded.** If the backend serves another model, a lower service tier, or
+  unusually slow answers, the proxy writes it to a local log.
 - **Relay quota can steer routing.** Some relays only show their quota on a web panel. Export it to
   `~/.opencodex/provider-quota.json` and the dashboard shows it next to the other quotas; a Combo
   skips a provider whose window is used up.
@@ -79,20 +92,6 @@ Everything else is upstream opencodex, including its own retry, replay and Combo
   `gemini-3.8-flash`.
 - **Updates come from this fork.** `ocx update` and the dashboard install this repository's release
   tarball, never the upstream npm package.
-
-### Not active since 2.100
-
-Earlier cuts (up to `2.92.0-skyhua.1`) also had the items below. The move to upstream 2.100.2 replaced
-the code that called them, so they do nothing in the current release:
-
-- the paced 5s/12s/25s/45s capacity retry, and the retry of a refusal inside a 200 SSE stream
-- resending after a WebSocket closed before any output
-- the repetition guard for direct sessions
-- the log of substituted models, lowered service tiers and slow turns
-- the Combo capacity hold (10 minutes up to 24 hours) and the 30-minute hold after a wrong probe answer
-- the switch to HTTP for the whole official lane after repeated WebSocket closes
-
-Upstream now covers part of this in its own way. Each item is compared with upstream before it returns.
 
 ## License
 

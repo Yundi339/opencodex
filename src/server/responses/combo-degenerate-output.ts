@@ -400,7 +400,7 @@ export function markComboTargetDegenerate(
   });
   const parked = noteProviderFailure(target.provider);
   console.warn(
-    `[combo] ${comboId}: ${target.provider}/${target.model} produced degenerate output (${detail});`
+    `[combo] ${target.provider} produced degenerate output;`
     + ` target cooled ${Math.round(COMBO_DEGENERATE_COOLDOWN_MS / 1000)}s`
     + (parked ? ", provider shared failure hold armed" : ""),
   );
@@ -485,6 +485,8 @@ export function guardComboDegenerateOutput(
           void reader.cancel("combo degenerate output").catch(() => undefined);
           return;
         }
+        // One chunk per pull: the consumer decides how fast a long answer is pulled in.
+        return;
       }
     },
     cancel(reason) {
@@ -492,7 +494,7 @@ export function guardComboDegenerateOutput(
       monitor.dispose();
       return reader.cancel(reason);
     },
-  });
+  }, { highWaterMark: 0 });
   const guarded = new Response(body, {
     status: response.status,
     statusText: response.statusText,
@@ -533,7 +535,7 @@ function nativeTerminalFrame(label: string): Uint8Array {
     type: "response.failed",
     response: { status: "failed", error, last_error: error },
   });
-  return new TextEncoder().encode("event: response.failed\n\ndata: " + payload + "\n\ndata: [DONE]\n\n");
+  return new TextEncoder().encode("event: response.failed\ndata: " + payload + "\n\ndata: [DONE]\n\n");
 }
 
 export function guardNativeDegenerateOutput(
@@ -548,7 +550,7 @@ export function guardNativeDegenerateOutput(
     if (options.lane) noteLaneDegenerate(options.lane, detail);
     console.warn(
       "[degenerate] " + (options.label ?? "native stream") + " repeated itself; cutting the stream"
-      + (options.lane ? " (lane " + options.lane.slice(0, 8) + ")" : "") + ": " + detail,
+      + (options.lane ? " (lane " + options.lane.slice(0, 8) + ")" : ""),
     );
     options.onVerdict?.(detail);
   });
@@ -587,6 +589,8 @@ export function guardNativeDegenerateOutput(
           void reader.cancel("degenerate output").catch(() => undefined);
           return;
         }
+        // One chunk per pull: the consumer decides how fast a long answer is pulled in.
+        return;
       }
     },
     cancel(reason) {
@@ -594,7 +598,7 @@ export function guardNativeDegenerateOutput(
       monitor.dispose();
       return reader.cancel(reason);
     },
-  });
+  }, { highWaterMark: 0 });
   // Same reason as the combo half: a rebuilt Response carries no in-memory markers, and the
   // layers above (WS eager relay, client wire, replay verdicts) key on them.
   return carryResponseMarkers(response, new Response(body, {

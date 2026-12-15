@@ -864,6 +864,8 @@ export interface TransientRetryOptions extends ResetRetryOptions {
    * declined one. Opt-in, and bounded by the same ladder the caller passed above.
    */
   retrySsePreludeDecline?: boolean;
+  /** Restates identity markers on the body {@link retrySsePreludeDecline} rebuilds. */
+  carryResponseMarkers?: (source: Response, rewrapped: Response) => Response;
   /**
    * How long this caller can wait on an honoured `Retry-After`, defaulting to
    * {@link RETRY_AFTER_CEILING_MS}. It is a deadline, never a clamp: an instruction inside it
@@ -1208,6 +1210,31 @@ async function observeRetryBody(res: Response, signal?: AbortSignal, checkOverfl
   }
 }
 
+const SPENT_QUOTA_VERDICT = /usage_limit|usage_not_included|insufficient_quota|insufficient_balance|quota[ _](?:exhausted|exceeded)|usage limit (?:has been )?reached/i;
+
+/** Whether a 429 says the plan window is spent, as opposed to "too many requests right now". */
+function statesSpentQuota(res: Response, signal?: AbortSignal): Promise<boolean> {
+  return bodyStates(res, text => SPENT_QUOTA_VERDICT.test(text), signal);
+}
+
+/**
+ * Whether a gateway status carries an encrypted-state rejection. Waiting cannot cure that one: the
+ * same bytes are refused every time, and the caller has a rebuild for it.
+ */
+function statesEncryptedStateRejection(res: Response, signal?: AbortSignal): Promise<boolean> {
+  return bodyStates(res, text => /encrypted/i.test(text) && /verif|decrypt|decod|pars/i.test(text), signal);
+}
+
+async function bodyStates(res: Response, matches: (text: string) => boolean, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const { text } = await withPausedResponseHeaderDeadline(signal,
+      () => peekBodyText(res, CONTEXT_OVERFLOW_PEEK_BYTES, CONTEXT_OVERFLOW_PEEK_MS, signal));
+    return matches(text);
+  } catch {
+    return false;
+  }
+}
+
 /** Honor wire vetoes; recovery callers can also require a conclusive body before authorizing a resend. */
 export async function hasUpstreamReplayRefusal(
   response: Response, signal?: AbortSignal, options?: { requireCompleteBody?: boolean },
@@ -1369,6 +1396,7 @@ export async function fetchWithTransientRetry(
       // The caller opted in because it knows this endpoint speaks the Responses event protocol, so a
       // decline that arrives with a wrong or missing content-type must still be caught.
       acceptAnyContentType: true,
+      carryMarkers: opts.carryResponseMarkers,
       // The declined bytes may have sealed the turn (an explicit veto), and this runs long after
       // the ladder returned, so the gate is asked again right before the send.
       resend: async () => rungAllowed() ? await sendRung() : null,
@@ -1463,6 +1491,9 @@ export async function fetchWithTransientRetry(
       // cannot duplicate a step, and an explicit Retry-After is honoured in full when it fits the
       // ceiling. Without a ladder a 429 stays what it was: a status the caller owns.
       if (refused || rateLimitDelays.length === 0 || opts.abortSignal?.aborted || !rungAllowed()) return res;
+      // A spent plan window does not turn over inside this ladder, and the caller has better moves
+      // than waiting (another account, a locked main, the reset time shown to the person).
+      if (await statesSpentQuota(res, opts.abortSignal)) return res;
       if (rateLimitRetriesUsed >= rateLimitDelays.length) {
         console.warn(
           `[upstream-retry] rate limited 429${opts.label ? ` (${opts.label})` : ""} — ladder exhausted after `
@@ -1508,7 +1539,8 @@ export async function fetchWithTransientRetry(
     // Capacity lane, checked BEFORE the slow gate: the canonical backend's shed answers arrive in
     // anywhere from 1s to 36s (measured 2026-09-23), so gating on elapsed time missed the fast
     // half of them entirely.
-    const capacityStatus = res.status === 502 || res.status === 503 || res.status === 504;
+    const capacityStatus = (res.status === 502 || res.status === 503 || res.status === 504)
+      && !(capacityDelays.length > 0 && await statesEncryptedStateRejection(res, opts.abortSignal));
     if (capacityStatus && capacityDelays.length > 0 && capacityRetriesUsed === 0
       && fastRefusalResendsUsed < FAST_REFUSAL_RESEND_DELAYS_MS.length
       && isAuthoritativePreOutputRefusal(res) && rungAllowed()) {

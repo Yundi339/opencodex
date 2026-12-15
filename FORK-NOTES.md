@@ -17,47 +17,34 @@ one of them against this list before treating it as a regression:
 
 | file | why it fails here |
 | --- | --- |
-| `tests/responses/ws-ambiguous-resend.test.ts` | a pre-content socket death settles a REPLAYABLE 502 instead of a non-replayable one, so the ladder re-dials; the dispatch-level replacement path stays unused |
-| `tests/responses/ws-upstream.test.ts` | the prelude is held (the Response resolves on first content or terminal, not on the first frame); deadline settles are replayable 504s; the quota header carries the value at commit |
-| `tests/responses/ws-upstream-reuse.test.ts` | a reused socket that fails pre-content settles a replayable 502; `x-client-request-id` is part of the reuse key |
-| `tests/responses/ws-failure-stage.test.ts` | same prelude hold and replayable timeout settle |
-| `tests/responses/responses-send-budget-counts.test.ts` | a fully exhausted ladder answers the 503 envelope, and a replay refusal hops (bounded) instead of stopping |
-| `tests/codex-integration/combos.test.ts` | local cooldowns are capped at two minutes, and an exhausted quota window demotes a row instead of excluding it |
-| `tests/codex-integration/combo-*-cooldown.test.ts`, `combo-authoritative-reset.test.ts` | the same two-minute local cap |
-| `tests/routing/router-combo-failover-classification.test.ts`, `tests/server/replay-refusal-parity.test.ts` | the bounded refusal hop |
-| `tests/responses/responses-account-label.test.ts`, `responses-opaque-blob-recovery.test.ts` | the canonical 502 absorb rung waits 5s before its resend |
-| `tests/codex-integration/gpt6-native-rows.test.ts` | the fork's model roster adds the gpt-6 rows |
-| `tests/ci-workflows/*` (docs parity, release line, file-size ratchet) | the fork's own README, release naming and added files |
+| `tests/responses/responses-combo-exhausted-error.test.ts`, `responses-combo-unavailable-cause`, `responses-combo-run-turn-classified-failure`, `combo-replay-refusal-attribution`, `responses-compaction-preturn-429-fallback`, `responses-anthropic-thinking-signature-recovery`; `tests/adapters/anthropic/anthropic-combo-account-cooldown`, `anthropic-pool-usage-limit`; `tests/providers/github-copilot/github-copilot-auto-runtime` | on the Responses wire a Combo whose rows all failed for a channel-shaped reason answers `503 combo_unavailable`, not the last row's 429, 402 or 401 |
+| `tests/codex-integration/combos.test.ts`, `combo-cooldown-reprobe`, `combo-last-resort`, `catalog-zero-credit-picker` | a cooling or quota-spent row is demoted, not excluded, so it is still tried when nothing better is left |
+| `tests/responses/responses-compaction-override.test.ts` | a spent API key is skipped for the rest of the pass, and the fixture gives both rows the same key |
+| `tests/responses/droid-reasoning-defaults.test.ts` | the third failure in a row parks the provider for two minutes, and the fixture reuses one failing provider |
+| `tests/adapters/google/gemini-4-argon-antigravity.test.ts`, `gemini-web-search`, `google-antigravity-wire`, `gemini-37-flash-migration`, `antigravity-account-roster`; `tests/responses/protocol-argon-thought-boundary`; `tests/codex-integration/codex-catalog` (one case) | the fork's Antigravity model roster and wire ids |
+| `tests/responses/responses-core-modules.test.ts` (line limit), `tests/ci-workflows/*` (docs parity, release line, file-size ratchet) | the fork's README, release naming and file sizes |
 
 Environment-only failures unrelated to this fork (they fail on a pristine checkout of the upstream base too):
 `tests/server/management-provider-validation.test.ts` and
 `tests/adapters/anthropic/anthropic-fast-opt-in.test.ts`.
 
-## Status since the 2.100 sync (December 2026)
-
-Read this before any section below: several of them describe code that no longer runs.
+## The 2.100 sync and the replay (December 2026)
 
 The sync to upstream 2.100.2 (`22aa43c75`) kept the fork's own files but took upstream's version of the
-files that called them, and neither its release notes nor the README said so. Found on 2026-12-15 by
-checking who imports each fork module. State at 2.100.25-skyhua.1:
+files that called them, and neither its release notes nor the README said so. From 2.100.2-skyhua.1 to
+2.100.25-skyhua.1 most of the hardening below existed without a caller. `2.100.25-skyhua.2` wires it up
+again: the change set `upstream-v2.92.0..v2.92.0-skyhua.1` was merged three-way onto 2.100.25.
 
-| area | state |
+Where upstream had grown its own answer to the same problem, the two were joined instead of stacked:
+
+| area | how it works now |
 | --- | --- |
-| per-conversation routing reset and HTTP demotion (`ws-thread-transport.ts`) | active |
-| relay panel quota (`quota-routing-cache.ts`, `provider-routes.ts`) | exhaustion is active; `panelProviderDegraded` and `panelProviderHopeless` have no caller |
-| locked main account re-reads its quota (`quota-auto-refresh.ts`) | active |
-| cross-turn WebSocket reuse, `upstreamWebsocket: false`, fork updates | active |
-| paced capacity ladder, SSE prelude retry (`sse-prelude-retry.ts`) | no caller |
-| replayable capacity decline and pre-output close (`codexWsCapacityDeclineFailure`) | no caller |
-| native repetition guard (`combo-degenerate-output.ts`) | file is empty |
-| attestation, cookie and latency ledgers (`response-attestation.ts`) | no caller |
-| provider capacity hold, capacity window, probe quality hold | recorded or exported, never read by routing |
-| lane breaker (`codex-ws-lane.ts`) | checked, but nothing reports a refusal to it, so it never trips |
-| turn-state observer, client fingerprint guard | no caller |
-
-The last cut with all of them wired is `v2.92.0-skyhua.1`. Since 2.100.19 upstream also seals a turn once
-it may have been sent (`src/lib/turn-replay-gate.ts`), so a restored ladder has to ask that gate before
-each resend instead of bypassing it.
+| replay safety | upstream seals a turn that must not run twice (`src/lib/turn-replay-gate.ts`). Every fork rung asks that gate before it sends, and an operator spend ceiling still counts each rung |
+| refusal before output | upstream's pre-output hold (`subscriptionPreOutputRefusalHold`) replaces the fork's prelude queue. The fork turns it on for every canonical forward account, holds up to 25 s, and also accepts the backend's overload sentence when no code is stated |
+| in-socket resend | gone. The quick 1.5 s and 4 s resends moved into `fetchWithTransientRetry` and use a fresh send |
+| socket closed or silent before output | settled replayable, so the ladder sends again |
+| a Combo row on the official lane | hops at once while another row can take the turn. Only the last row waits through the paced resends |
+| quota-only Combos | keep upstream's rules: no refusal hop, no last resort, and the provider's own refusal reaches the client |
 
 After each upstream sync, check that every fork module still has a caller, not only that it exists.
 
@@ -87,7 +74,7 @@ The ChatGPT backend declines in several different ways, and each one used to sur
 | layer | when | file |
 | --- | --- | --- |
 | paced resend ladder 5s/12s/25s/45s | a 502/503/504 status on the canonical row | `src/lib/upstream-retry.ts` |
-| WebSocket prelude hold + in-socket resend (1.5s/4s) | a decline after `response.created`, before content | `src/server/responses/codex-ws-exchange.ts` |
+| pre-output hold + quick resends (1.5s/4s) | a decline after `response.created`, before content | `src/server/responses/codex-ws-exchange.ts`, `src/lib/upstream-retry.ts` |
 | replayable 503 for a declined create | the socket cannot be reused after a decline | `src/server/responses/codex-ws-wire.ts` |
 | SSE prelude hold + splice retry | a 200 whose *body* carries the decline | `src/lib/sse-prelude-retry.ts` |
 
