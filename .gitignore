@@ -103,3 +103,4 @@ desktop/bun.lock
 # Python bytecode from the tooling in tools/
 __pycache__/
 *.pyc
+scripts/diagnostics/**/target/

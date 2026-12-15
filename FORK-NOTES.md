@@ -33,6 +33,34 @@ Environment-only failures unrelated to this fork (they fail on a pristine checko
 `tests/server/management-provider-validation.test.ts` and
 `tests/adapters/anthropic/anthropic-fast-opt-in.test.ts`.
 
+## Status since the 2.100 sync (December 2026)
+
+Read this before any section below: several of them describe code that no longer runs.
+
+The sync to upstream 2.100.2 (`22aa43c75`) kept the fork's own files but took upstream's version of the
+files that called them, and neither its release notes nor the README said so. Found on 2026-12-15 by
+checking who imports each fork module. State at 2.100.25-skyhua.1:
+
+| area | state |
+| --- | --- |
+| per-conversation routing reset and HTTP demotion (`ws-thread-transport.ts`) | active |
+| relay panel quota (`quota-routing-cache.ts`, `provider-routes.ts`) | exhaustion is active; `panelProviderDegraded` and `panelProviderHopeless` have no caller |
+| locked main account re-reads its quota (`quota-auto-refresh.ts`) | active |
+| cross-turn WebSocket reuse, `upstreamWebsocket: false`, fork updates | active |
+| paced capacity ladder, SSE prelude retry (`sse-prelude-retry.ts`) | no caller |
+| replayable capacity decline and pre-output close (`codexWsCapacityDeclineFailure`) | no caller |
+| native repetition guard (`combo-degenerate-output.ts`) | file is empty |
+| attestation, cookie and latency ledgers (`response-attestation.ts`) | no caller |
+| provider capacity hold, capacity window, probe quality hold | recorded or exported, never read by routing |
+| lane breaker (`codex-ws-lane.ts`) | checked, but nothing reports a refusal to it, so it never trips |
+| turn-state observer, client fingerprint guard | no caller |
+
+The last cut with all of them wired is `v2.92.0-skyhua.1`. Since 2.100.19 upstream also seals a turn once
+it may have been sent (`src/lib/turn-replay-gate.ts`), so a restored ladder has to ask that gate before
+each resend instead of bypassing it.
+
+After each upstream sync, check that every fork module still has a caller, not only that it exists.
+
 ## What this fork changes
 
 ### 1. Combo ladders stop failing the whole turn on one row's answer
@@ -388,6 +416,7 @@ tools/fork-release-pack.sh /tmp/ocx-pack     # builds gui/dist when missing, pac
 git tag -a v<base>-skyhua.<n> -m "skyhua hardening fork, based on opencodex <base> -- <what changed>"
 git push origin v<base>-skyhua.<n>    # gitea-lan
 git push github v<base>-skyhua.<n>    # github
+git push origin HEAD:main && git push github HEAD:main   # main always follows the newest cut
 gh release create v<base>-skyhua.<n> -R skyhua0224/opencodex --latest \
   --title "..." --notes-file /tmp/notes.md \
   /tmp/ocx-pack/opencodex-<version>.tgz /tmp/ocx-pack/opencodex-skyhua.tgz
