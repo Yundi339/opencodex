@@ -1468,7 +1468,10 @@ export async function fetchWithTransientRetry(
   let consecutiveOverloads = 0;
   /** Wait out one rung of the capacity or rate-limit ladder, then make its send. */
   const absorb = async (declined: Response, waitMs: number): Promise<Response> => {
-    cancelResponseBodyBestEffort(declined);
+    // Under a spend ceiling the send can still be refused after the wait; the provider's own answer
+    // then has to reach the caller intact.
+    if (spendCapped()) retainedResponse = await retainPacedRetryResponse(declined, opts.abortSignal, opts.readRetryResponseBody);
+    else cancelResponseBodyBestEffort(declined);
     await sleepWithAbort(waitMs, opts.abortSignal);
     opts.onCapacityWait?.(waitMs);
     attemptStart = Date.now();
@@ -1540,7 +1543,8 @@ export async function fetchWithTransientRetry(
     // anywhere from 1s to 36s (measured 2026-09-23), so gating on elapsed time missed the fast
     // half of them entirely.
     const capacityStatus = (res.status === 502 || res.status === 503 || res.status === 504)
-      && !(capacityDelays.length > 0 && await statesEncryptedStateRejection(res, opts.abortSignal));
+      && !(capacityDelays.length > 0 && (await statesEncryptedStateRejection(res, opts.abortSignal)
+        || await statesSpentQuota(res, opts.abortSignal)));
     if (capacityStatus && capacityDelays.length > 0 && capacityRetriesUsed === 0
       && fastRefusalResendsUsed < FAST_REFUSAL_RESEND_DELAYS_MS.length
       && isAuthoritativePreOutputRefusal(res) && rungAllowed()) {

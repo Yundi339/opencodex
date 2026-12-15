@@ -453,7 +453,9 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
        * ladder asks that gate before every send, so this never overrides one.
        */
       const replayable = (socketDied || status === 504) && sent && !responseCommitted
-        && metadata !== null && !nativeControl && !preludeReplayVeto;
+        && metadata !== null && !nativeControl && !preludeReplayVeto
+        // An operator who set `retryOnReset` decided how a dead socket is replaced.
+        && !(socketDied && preOutputRefusalHold?.operatorResetPolicy === true);
       // Otherwise a held preamble or refusal was a commit deferred, not avoided: settle as the
       // committed body failure it would have been, never as a new pre-response gateway status.
       if (deferredCommit && !replayable) commitResponse();

@@ -12,6 +12,7 @@
  * throttled warning in the service log, so a hit is visible without enabling debug logging. The
  * body scan reads at most the first {@link MAX_SNIFF_BYTES} of a response and never retains it.
  */
+import { createHash } from "node:crypto";
 import { appendFile, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "../config/paths";
@@ -108,8 +109,9 @@ function record(kind: string, detail: Record<string, unknown>, where: TurnStateW
   console.warn(`[turn-state] ${kind} observed: ${JSON.stringify(detail).slice(0, 300)}`);
 }
 
-function describe(value: string): string {
-  return value.trim().slice(0, 240).replace(/\s+/g, " ");
+/** The state is a bearer handle for a conversation, so only its length and digest are recorded. */
+function describe(value: string): { length: number; sha256: string } {
+  return { length: value.length, sha256: createHash("sha256").update(value.trim()).digest("hex").slice(0, 12) };
 }
 
 /**
@@ -178,7 +180,6 @@ export function createTurnStateSniffer(where: TurnStateWhere): TurnStateSniffer 
         hits += 1;
         record("response-body", {
           marker,
-          snippet: describe(text.slice(Math.max(0, index - 80), index + 200)),
           inspectedBytes,
         }, where);
         return;
@@ -254,7 +255,7 @@ export function observeTurnStateRequestBody(
         if (index < 0) continue;
         record("request-body", {
           marker,
-          snippet: describe(serialized.slice(Math.max(0, index - 80), index + 200)),
+          offset: index,
         }, where);
         return;
       }

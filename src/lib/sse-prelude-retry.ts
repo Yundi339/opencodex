@@ -230,6 +230,20 @@ function isReplayUnsafeFrame(frameText: string): boolean {
   return frameText.includes("\"replayUnsafe\"") && !/"replayUnsafe"\s*:\s*false/.test(frameText);
 }
 
+/** Partial output can ride on a lifecycle or failure frame instead of its own event. */
+function carriesOutput(frameText: string): boolean {
+  if (!frameText.includes("\"output\"")) return false;
+  const dataLine = frameText.split("\n").filter(line => line.startsWith("data:")).pop();
+  try {
+    const event = JSON.parse(dataLine?.slice(5).trim() ?? "") as { output?: unknown; response?: { output?: unknown } | null };
+    return [event.output, event.response?.output].some(output => output != null && (!Array.isArray(output) || output.length > 0));
+  } catch {
+    return true;
+  }
+}
+
+const forbidsResend = (frameText: string): boolean => isReplayUnsafeFrame(frameText) || carriesOutput(frameText);
+
 /** Split off the complete frames; both LF and CRLF blank lines end one. */
 function splitFrames(bytes: Uint8Array): { frames: Uint8Array[]; rest: Uint8Array<ArrayBuffer> } {
   const frames: Uint8Array[] = [];
@@ -329,14 +343,14 @@ export function withSsePreludeDeclineRetry(
     for (const [index, frame] of frames.entries()) {
       const text = decodeFrame(frame);
       const type = frameType(text);
-      if (isDeclineFrame(text, type) && !isReplayUnsafeFrame(text)) {
+      if (isDeclineFrame(text, type) && !forbidsResend(text)) {
         if (!(await retryDecline())) release(...frames.slice(index));
         return true;
       }
       const comment = type === undefined && text.startsWith(":");
       if (comment) { out.push(frame); continue; }
       const prelude = type !== undefined && (PRELUDE_TYPES.has(type) || type.startsWith("codex.") || !isContentFrame(text, type));
-      if (isReplayUnsafeFrame(text) || !prelude) {
+      if (forbidsResend(text) || !prelude) {
         release(...frames.slice(index));
         return true;
       }

@@ -81,6 +81,11 @@ The ChatGPT backend declines in several different ways, and each one used to sur
 A decline after content has already been delivered is passed through untouched: a resend there
 would generate a second answer for the same turn.
 
+The ladder is a default. A provider with its own `transientRetryOn5xx` uses that policy instead, a
+provider with `retryOnReset` uses that one for a dead WebSocket, and `OCX_CAPACITY_LADDER=0` turns the
+ladder off everywhere. Clients that steer or inject over a WebSocket get their first event at once, so
+nothing is held back for them.
+
 ### 3. Transport behaviour per conversation
 
 - `src/server/ws-thread-transport.ts` (new): a conversation that keeps collecting overload

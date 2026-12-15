@@ -198,13 +198,16 @@ export function subscriptionPreOutputRefusalHold(
     return undefined;
   }
   const canonicalForward = isCanonicalOpenAiForwardProvider(provider);
-  if (usesCodexForwardPoolAuth(authCtx, provider) || (authCtx.kind === "main" && canonicalForward)) {
-    const policy = transientRetryPolicyFor(provider);
+  const policy = transientRetryPolicyFor(provider);
+  // The main account holds by default; an operator's own `transientRetryOn5xx` decides when it is set.
+  if (usesCodexForwardPoolAuth(authCtx, provider)
+    || (authCtx.kind === "main" && canonicalForward && (policy !== null || provider.transientRetryOn5xx === undefined))) {
     const configuredHoldMaxMs = provider.transientRetryOn5xx?.enabled === false
       ? undefined
       : provider.transientRetryOn5xx?.holdMaxMs;
-    return codexWsPreOutputRefusalHold(connectMs, undefined, policy?.holdMaxMs ?? configuredHoldMaxMs
+    const hold = codexWsPreOutputRefusalHold(connectMs, undefined, policy?.holdMaxMs ?? configuredHoldMaxMs
       ?? (canonicalForward ? CANONICAL_FORWARD_REFUSAL_HOLD_MAX_MS : undefined));
+    return hold && provider.retryOnReset !== undefined ? { ...hold, operatorResetPolicy: true } : hold;
   }
   return undefined;
 }

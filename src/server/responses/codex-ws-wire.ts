@@ -233,6 +233,8 @@ export const CODEX_WS_PRE_OUTPUT_REFUSAL_HOLD_MAX_MS = 10_000;
 export interface CodexWsPreOutputRefusalHold {
   maxMs: number;
   until: number;
+  /** The operator set `retryOnReset`, so a dead socket follows that policy instead of the ladder. */
+  operatorResetPolicy?: boolean;
 }
 
 /**

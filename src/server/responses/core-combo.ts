@@ -84,7 +84,7 @@ import { cachedProviderQuotaIsExhausted } from "../../combos/resolve";
 import { getCachedProviderRoutingQuota, panelProviderHopeless } from "../../providers/quota-routing-cache";
 import { sleepWithAbort } from "../../lib/upstream-retry";
 import { formatErrorResponse } from "../../bridge";
-import { SEND_BUDGET_EXHAUSTED_CODE } from "../../lib/errors";
+import { REQUIRED_TOOL_CONTRACT_CODE, SEND_BUDGET_EXHAUSTED_CODE } from "../../lib/errors";
 import {
   expandPreviousResponseInput,
   previousResponseRestoredPrefixLength,
@@ -391,6 +391,8 @@ function eligibleJevComboChoices(
       exclude: excluded, eligible, now, allowCooldownReprobe: false, cooldownReprobeTargets: reserved,
     });
     if (!pick) break;
+    // The picker falls back to cooling rows; a decision only gets them when nothing is healthy.
+    if (choices.length > 0 && (pick.rank ?? 0) > (choices[0]!.pick.rank ?? 0)) break;
     const key = targetKey(pick.target);
     excluded.add(key);
     // The TypeSafe row owns a decision credential, not an inference transport.
@@ -486,9 +488,8 @@ export async function executeComboResponses(
   for (const target of combo.targets) {
     if (!probeModels.has(target.provider)) probeModels.set(target.provider, target.model);
   }
-  const probeKey = config.apiKeys?.[0]?.key;
   for (const [provider, model] of probeModels) {
-    if (claimProviderProbe(provider)) probeProviderInBackground(provider, model, probeKey);
+    if (claimProviderProbe(provider)) probeProviderInBackground(provider, model, config.apiKeys?.[0]?.key);
   }
   // The ladder's own scope, derived from what this combo DECLARES. It shares the request-wide
   // counter with the holder that arrived on options -- a combo child already inherited that
@@ -839,7 +840,7 @@ export async function executeComboResponses(
   const passEligible = (target: (typeof combo.targets)[number]): boolean =>
     targetEligible(target)
     && !hotSites.has(siteKeyOf(target.provider))
-    && !quotaHoldSites.has(accountKeyOf(target.provider));
+    && (quotaHoldSites.size === 0 || !quotaHoldSites.has(accountKeyOf(target.provider)));
   const describeComboGates = (attempted: ReadonlySet<string>): string => {
     const now = Date.now();
     return combo.targets.map(target => {
@@ -2455,7 +2456,7 @@ export async function executeComboResponses(
   // Chat client reads the provider's own error type and applies its own policy. A refusal this
   // proxy wrote itself also stays as written.
   const bareChannelFailure = !combo.quotaOnlyFallback && (options.inboundWire ?? "responses") === "responses"
-    && !isProxyError(failure) && (failure === lastFailure || failure === quotaFailure);
+    && !isProxyError(failure) && lastFailureUpstreamCode !== REQUIRED_TOOL_CONTRACT_CODE && (failure === lastFailure || failure === quotaFailure);
   if (lastFailure && bareChannelFailure) {
     console.warn(
       `[combo] ${comboLogLabel(config, comboId)}: ladder stopped (${ladderStopReason ?? "exhausted"}) after ${logCtx.attempts?.length ?? 0} attempt(s), returning ${lastFailure.status}; gates: ${describeComboGates(lastAttempted)}`,

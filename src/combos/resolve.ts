@@ -589,6 +589,11 @@ export function pickComboTarget(
    *   recently stuck), 2 held (tripped breaker, official capacity hold).
    */
   const rankOf = (target: NormalizedComboTarget): number => {
+    // A cooled target this request reserved for a probe is picked as if it were healthy.
+    const cooling = !reprobeBypass(target) && isComboTargetInCooldown(comboId, target, now);
+    // `cooldownReprobe` is the operator's own rule for cooled rows: skip them, and probe on its
+    // interval. Demoting them here would send to a row that setting keeps quiet.
+    if (cooling && combo.cooldownReprobe !== undefined) return -1;
     if (!routable(target)) return -1;
     const hold = providerHoldKind(target.provider, now);
     // The official-OpenAI capacity lock is the operator's "leave this account alone" verdict:
@@ -596,8 +601,6 @@ export function pickComboTarget(
     // the ladder's final answer is what made a fully parked ladder look like a 429 storm, and
     // walking a risk-controlled account to save one failed turn is the trade the ladder refuses.
     if (hold === "capacity") return options.allowCapacityParked === true ? 1 : -1;
-    // A cooled target this request reserved for a probe is picked as if it were healthy.
-    const cooling = !reprobeBypass(target) && isComboTargetInCooldown(comboId, target, now);
     if (cooling && isComboTargetBreakerOpen(comboId, target, now)) return 2;
     const demoted = hold === "failures"
       || cooling
@@ -969,7 +972,7 @@ export async function pickComboTargetWithWait(
         now: now + normalDelay,
         eligible: normalOnly,
       });
-      if (waited) return waited;
+      if (waited && !isComboTargetInCooldown(comboId, waited.target, now + normalDelay)) return waited;
     }
     // No normal target is reachable. Fall through; the last resort is eligible.
   }
@@ -990,7 +993,7 @@ export async function pickComboTargetWithWait(
     prefer: options.prefer,
     allowCapacityParked: options.allowCapacityParked,
   });
-  if (!pick || pick.rank === 0 || remainingWaitMs <= 0 || options.abortSignal?.aborted) return pick;
+  if (pick?.rank === 0 || remainingWaitMs <= 0 || options.abortSignal?.aborted) return pick;
   const combo = getCombo(config, comboId);
   if (!combo) throw new UnknownComboError(comboId);
   const waitingTargets = combo.targets.filter(target =>

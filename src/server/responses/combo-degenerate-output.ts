@@ -287,6 +287,11 @@ function createDegenerateStreamMonitor(onTrigger: (detail: string) => void): Deg
   const observe = (payload: Record<string, unknown>): void => {
     const type = typeof payload.type === "string" ? payload.type : "";
     switch (type) {
+      case "response.created":
+        // One native stream can carry several responses, and the same call in each is a chain the
+        // client is driving, not a loop inside one answer.
+        recentSignatures.length = 0;
+        return;
       case "response.output_text.delta":
         noteText("text", payload.delta);
         return;

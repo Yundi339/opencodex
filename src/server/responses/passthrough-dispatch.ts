@@ -18,6 +18,7 @@ import { resolveContextPrincipal } from "../auth-cors";
 import { NativeInjectionReplay } from "./native-injection-replay";
 import { NativeSteeringReplay } from "./native-steering-replay";
 import type {
+  HandleResponsesOptions,
   ResponsesRequestContext,
   ResponsesAdmissionState,
   PassthroughAdmissionState,
@@ -313,16 +314,21 @@ function capacityRetryOptions(
   providerName: string | undefined,
   provider: OcxProviderConfig,
   authCtx: ResponsesAdmissionState["authCtx"],
-  comboHasNextTarget: boolean | undefined,
+  options: Pick<HandleResponsesOptions, "comboHasNextTarget" | "nativeControl" | "inboundTransport">,
 ) {
   // Another target can take the turn now, so waiting here only delays the hop. The last one waits.
-  if (comboHasNextTarget === true) return {};
+  if (options.comboHasNextTarget === true) return {};
+  // An operator who set `transientRetryOn5xx` chose the number of sends; the ladder is only a default.
+  if (provider.transientRetryOn5xx !== undefined || process.env.OCX_CAPACITY_LADDER === "0") return {};
   const canonical = isCanonicalOpenAiForwardProvider(provider);
+  // A client that steers or injects needs `response.created` at once, so nothing may be held back.
+  const steerable = options.nativeControl !== undefined && options.inboundTransport === "websocket"
+    && nativeResponseControlEligible(provider, options.nativeControl);
   return {
     retrySlowCapacity: canonical,
     retryCapacityDeferralsMs: capacityAbsorbDelays(providerName, provider),
     retryRateLimitDeferralsMs: usesCodexForwardPoolAuth(authCtx, provider) ? undefined : rateLimitAbsorbDelays(provider),
-    retrySsePreludeDecline: canonical,
+    retrySsePreludeDecline: canonical && !steerable,
     carryResponseMarkers,
   };
 }
@@ -1217,7 +1223,7 @@ export async function preparePassthroughExchange(
           // gpt-6-sol turn whose first send came back 503 "Our servers are currently overloaded"
           // went straight to the client as a capacity error (measured 2026-09-24 13:27, three in a
           // row, sendCount=1) while the same provider on the recovery legs retried.
-          ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget),
+          ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options),
           onCapacityWait: waitMs => { absorbedWaitMs += waitMs; },
           // The OpenCode Go destination stalls-then-drops inference sends (ambiguous
           // pre-header resets surfacing as refused 429s); its subscription traffic is
@@ -1317,7 +1323,7 @@ export async function preparePassthroughExchange(
           attempts: remainingTransientSendBudget(transientSendAttempts()),
           overloadBackoff: overloadBackoff(),
           reserveRetrySpend, retryFrom, onSendsConsumed: accounting.report, claimAmbiguousResend: claimPreHeaderResend,
-          ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget) },
+          ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options) },
       );
     };
     const rebuildAndRefetch = async (
@@ -1413,7 +1419,7 @@ export async function preparePassthroughExchange(
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
             overloadBackoff: overloadBackoff(),
             reserveRetrySpend, retryFrom: reserveRetrySpend() ? preserveFailureResponse : undefined, onSendsConsumed: recoveryAccounting.report,
-            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget) },
+            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options) },
         );
       } catch (err) {
         return { failed: transportFailureResponse(err, replay) };
@@ -1793,7 +1799,7 @@ export async function preparePassthroughExchange(
           },
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
             overloadBackoff: overloadBackoff(),
-            reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options.comboHasNextTarget) },
+            reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider, admissionState.authCtx, options) },
         );
       } catch (err) {
         return transportFailureResponse(err);
