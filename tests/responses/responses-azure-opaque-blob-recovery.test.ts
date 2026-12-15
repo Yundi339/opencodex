@@ -207,7 +207,6 @@ describe("the recovery gate follows the adapter's declared Responses contract", 
     expect(shouldAttemptOpaqueBlobRecovery({ ...azure, status: 502 })).toBe(true);
     expect(shouldAttemptOpaqueBlobRecovery({ ...azure, status: 502, errorBody: UNRELATED_400 })).toBe(false);
     for (const status of [500, 503]) {
-    for (const status of [500, 503]) {
       expect({ status, recovers: shouldAttemptOpaqueBlobRecovery({ ...azure, status }) })
         .toEqual({ status, recovers: false });
     }
