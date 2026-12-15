@@ -175,7 +175,15 @@ export function recordCodexPreOutputRefusalOutcome(
 }
 
 /**
- * The pre-output refusal hold for Pool and explicitly opted-in canonical main sends (#6969).
+ * How long a canonical forward send waits for its verdict. The ChatGPT backend answers an
+ * overloaded create with an empty prelude and the refusal seconds later; upstream's ten seconds
+ * covers the common case, and a longer bound costs a turn nothing because the first real event
+ * ends the hold.
+ */
+const CANONICAL_FORWARD_REFUSAL_HOLD_MAX_MS = 25_000;
+
+/**
+ * The pre-output refusal hold for Pool and canonical main sends (#6969).
  * Never used for a combo child, whose own stream preflight already advances on a zero-output
  * terminal. Every projection a send produces must later pass through
  * {@link PoolPreOutputRefusals.restore}.
@@ -189,13 +197,14 @@ export function subscriptionPreOutputRefusalHold(
   if (comboAttempt) {
     return undefined;
   }
-  if (usesCodexForwardPoolAuth(authCtx, provider) || (authCtx.kind === "main"
-    && isCanonicalOpenAiForwardProvider(provider) && transientRetryPolicyFor(provider))) {
+  const canonicalForward = isCanonicalOpenAiForwardProvider(provider);
+  if (usesCodexForwardPoolAuth(authCtx, provider) || (authCtx.kind === "main" && canonicalForward)) {
     const policy = transientRetryPolicyFor(provider);
     const configuredHoldMaxMs = provider.transientRetryOn5xx?.enabled === false
       ? undefined
       : provider.transientRetryOn5xx?.holdMaxMs;
-    return codexWsPreOutputRefusalHold(connectMs, undefined, policy?.holdMaxMs ?? configuredHoldMaxMs);
+    return codexWsPreOutputRefusalHold(connectMs, undefined, policy?.holdMaxMs ?? configuredHoldMaxMs
+      ?? (canonicalForward ? CANONICAL_FORWARD_REFUSAL_HOLD_MAX_MS : undefined));
   }
   return undefined;
 }

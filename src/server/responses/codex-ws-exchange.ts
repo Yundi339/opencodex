@@ -2,7 +2,7 @@ import {
   replayRefusalVerdict, projectReplayRefusal, REPLAY_REFUSAL_NO_RETRY_HEADER,
   REPLAY_REFUSAL_NO_RETRY_VALUE, retainReplayRefusal, UPSTREAM_RESPONSE_REFUSED_CODE,
 } from "../../lib/upstream-retry";
-import { sealTurnReplay } from "../../lib/turn-replay-gate";
+import { sealTurnReplay, turnReplayRefusal } from "../../lib/turn-replay-gate";
 import { recordUpstreamReplayVerdict } from "../../lib/turn-replay-receipt";
 import { completeIncrementalFrame, recordIncrementalDispatch, type IncrementalPlan } from "./codex-ws-incremental";
 import { NativeSteeringError } from "./native-steering";
@@ -17,16 +17,19 @@ import { CODEX_RESPONSES_HTTP_URL, type PreparedCodexWsRequest } from "./codex-w
 import { CodexWsCorrelation } from "./codex-ws-correlation";
 import type { CodexWsSession } from "./codex-ws-session";
 import { captureSendAdmission } from "./send-admission";
+import { codexWsCrossTurnFirstFrameMs, noteCodexWsCrossTurnResult } from "./codex-ws-pool";
+import { noteCodexWsLaneRefusal, noteCodexWsLaneSuccess } from "./codex-ws-lane";
 import { UPGRADE_DEADLINE_MS, CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS,
   CODEX_WS_COMMITTED_SILENT_INTERVALS, MAX_CODEX_WS_FRAME_BYTES,
   MAX_CODEX_WS_QUEUE_BYTES, markCodexWsResponse, markCodexWsPreludeProjection, normalizeResponsesWsRelayEvent, closedBeforeTerminalMessage,
   codexWsCreateFrameExceedsLimit, codexWsFrameExceedsAdvertisedLimit, codexWsFailureDetail, codexWsPreResponseFailure,
   markCodexWsStage, codexWsOcxVersion,
   markCodexWsSocketDeath, codexWsWrapperStatus, isCodexWsTerminalEvent, type CodexWsFailureStage, type CodexWsStageRecord,
-  type CodexWsTerminalEvent, codexWsPreOutputRefusalStatus, isEmptyCodexWsLifecycleEvent, isCodexWsMetadataNotice,
+  type CodexWsTerminalEvent, codexWsPreOutputRefusalStatus, codexWsWordedOverloadStatus, isEmptyCodexWsLifecycleEvent, isCodexWsMetadataNotice,
   codexWsFrameResponseIds,
   codexWsFrameHasValidStreamId, codexWsValidRefusalLaneId,
-  markCodexWsPreOutputRefusal, responsesFrameIsReplayUnsafe, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
+  markCodexWsPreOutputRefusal, responsesFrameIsReplayUnsafe, type CodexWsPreOutputRefusalHold,
+  codexWsCapacityDeclineFailure, codexWsReusedSocketFailure } from "./codex-ws-wire";
 
 interface ExchangeOptions {
   incrementalPlan?: IncrementalPlan;
@@ -149,6 +152,18 @@ function refusalErrorBody(source: unknown): Record<string, string> {
   };
 }
 
+/** Terminal events that can state a verdict without carrying any output of their own. */
+const CONTENT_FREE_TERMINALS: ReadonlySet<string> = new Set(["response.failed", "response.incomplete"]);
+
+/** The message an upstream refusal carries, in either the bare `error` or the `response.failed` shape. */
+function errorVerdictText(payload: Record<string, unknown>): string {
+  const error = record(payload.error) ? payload.error : undefined;
+  const nested = record(payload.response) && record(payload.response.error) ? payload.response.error : undefined;
+  return [payload.message, payload.code, error?.message, error?.code, nested?.message, nested?.code]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ");
+}
+
 /** The sole SSE exchange state machine for both one-shot and retained sockets. */
 export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
   const { session, url, init, prepared, onQuota, beforeDispatch, bunVersion, nativeControl, beforeContinuation,
@@ -179,6 +194,15 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     let upstreamFrames = 0;
     let controlFrames = 0;
     let relayedEvents = 0;
+    /** Response events that were neither an empty lifecycle event nor a verdict: the turn has begun. */
+    let contentEvents = 0;
+    /** Deadline for the FIRST inbound frame on a socket that was reused for a later turn. */
+    let firstFrameTimer: ReturnType<typeof setTimeout> | undefined;
+    // The cross-turn half of the pool: this socket already served an earlier turn of the same
+    // conversation. Everything it adds is bounded by what the per-turn lifecycle already does --
+    // the only new failure mode is a socket the origin has retired but not closed, and that one is
+    // answered with a deadline (below) plus a REPLAYABLE settle, never with a stalled turn.
+    const crossTurn = session.crossTurnReuse === true;
     let pings = 0;
     let pongs = 0;
     let sentAt: number | null = null;
@@ -244,6 +268,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       clearTimeout(silenceTimer);
       clearTimeout(pingTimer);
       clearTimeout(holdTimer);
+      clearTimeout(firstFrameTimer);
       signal?.removeEventListener("abort", onAbort);
       metadata?.finish();
       correlation?.finish();
@@ -299,6 +324,17 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       terminalEvent,
       terminalErrorStatus,
     });
+
+    /** Attribution for cross-turn reuse: durations, a reason, a close code. No ids. */
+    const crossTurnNote = (ok: boolean, reason: string): void => {
+      if (!crossTurn) return;
+      noteCodexWsCrossTurnResult(ok, {
+        reason,
+        firstFrameMs: sentAt !== null && firstFrameAt !== null ? Math.max(0, firstFrameAt - sentAt) : null,
+        elapsedMs: sentAt !== null ? Math.max(0, Date.now() - sentAt) : null,
+        closeCode,
+      });
+    };
 
     const commitResponse = () => {
       if (responseCommitted) return;
@@ -402,9 +438,25 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
     const failStream = (error: unknown, status: 502 | 504 = 502, { socketDied = false } = {}) => {
       if (terminal) return;
       terminal = true;
-      // A held preamble or refusal was a commit deferred, not avoided: settle as the committed
-      // body failure it would have been, never as a new pre-response gateway status.
-      if (deferredCommit) commitResponse();
+      /**
+       * A socket that died under the send, or a deadline that expired, with nothing relayed is a
+       * resendable failure on this lane: at most empty lifecycle frames were held, the client has
+       * seen nothing, and the caller's capacity ladder re-dials a FRESH socket with its own pacing.
+       * Measured 2026-09-24/25: "codex websocket closed before a Responses terminal event (close
+       * 1006)" arrived after a prelude that never reached the client, and the turn was reported as
+       * failed instead of retried.
+       *
+       * Steering sessions keep the conservative marker: their frames are continuations whose replay
+       * rules belong to the steering channel. Anything else that reaches here is a verdict about
+       * THIS create -- a metadata budget, an oversized frame, a send that never left -- and
+       * re-sending it would only repeat the refusal. An upstream veto seals the turn, and the
+       * ladder asks that gate before every send, so this never overrides one.
+       */
+      const replayable = (socketDied || status === 504) && sent && !responseCommitted
+        && metadata !== null && !nativeControl && !preludeReplayVeto;
+      // Otherwise a held preamble or refusal was a commit deferred, not avoided: settle as the
+      // committed body failure it would have been, never as a new pre-response gateway status.
+      if (deferredCommit && !replayable) commitResponse();
       if (sent && !responseCommitted && metadata) {
         // Nothing has been promised to the client yet, so the honest answer is a gateway
         // status, not a 200 whose body then fails. The frame may already be executing
@@ -418,14 +470,24 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         try { controller?.close(); } catch { /* unused stream already closed */ }
         session.dispose();
         const message = error instanceof Error ? error.message : String(error);
-        const failureResponse = codexWsPreResponseFailure(status, message, prelude);
+        const failureResponse = replayable
+          ? codexWsCapacityDeclineFailure(status, message, prelude)
+          : codexWsPreResponseFailure(status, message, prelude);
         const stage = failureStage();
         markCodexWsStage(failureResponse, stageRecord(stage.requestBytes));
         // #4191: a socket that died under the send is the one settle the dispatch may replace,
         // once, and only under the operator's `retryOnReset` grant. Native steering and injection
         // are left out: their channel may already have sent continuation frames on this socket, so
         // the create frame alone no longer describes the turn.
-        if (socketDied && !nativeControl) markCodexWsSocketDeath(failureResponse, stage);
+        // The replayable settle buys that replacement through the capacity ladder without spending
+        // the request's one grant, so the marker stays for the settles the ladder will not touch.
+        if (socketDied && !nativeControl && !replayable) markCodexWsSocketDeath(failureResponse, stage);
+        // A reused socket that died before it said anything is the reuse failing, not the lane.
+        if (!signal?.aborted) crossTurnNote(false, "pre-content-failure");
+        if (replayable) {
+          console.warn("[codex-ws] nothing was relayed before the failure - settling a replayable "
+            + status + " so the retry ladder re-dials (" + message.slice(0, 80) + ")");
+        }
         markCodexWsPreludeProjection(failureResponse);
         resolve(failureResponse);
         return;
@@ -442,6 +504,51 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       if (committedResponse) {
         markCodexWsStage(committedResponse, stageRecord(Buffer.byteLength(frameText, "utf8")));
       }
+    };
+
+    /**
+     * Give up on a socket that was reused for this turn, before anything reached the client.
+     *
+     * Two shapes land here: a reused socket that answered with a verdict instead of a response, and
+     * one that answered with nothing at all within {@link codexWsCrossTurnFirstFrameMs}. Both mean
+     * this socket will not serve this turn, and both settle as a REPLAYABLE 502. The caller's
+     * capacity ladder then re-dials a FRESH socket. Nothing about the turn itself is decided here.
+     */
+    const abandonReusedSocket = (reason: string, verdict: string): void => {
+      if (terminal || responseCommitted || !metadata) return;
+      terminal = true;
+      // Claim the commit slot so no later path can resolve a second, 200 Response.
+      responseCommitted = true;
+      deferredCommit = false;
+      const prelude = heldHeaders ?? metadata.snapshot();
+      crossTurnNote(false, reason);
+      cleanup();
+      try { controller?.close(); } catch { /* unused stream already closed */ }
+      session.dispose();
+      const message = "codex websocket reused socket did not serve this turn (" + reason + ")"
+        + (verdict ? ": " + verdict : "");
+      console.warn("[codex-ws] " + message.slice(0, 160)
+        + " - settling a replayable 502 so the ladder re-dials a fresh socket");
+      const failureResponse = codexWsReusedSocketFailure(message, prelude);
+      markCodexWsStage(failureResponse, stageRecord(Buffer.byteLength(frameText, "utf8")));
+      markCodexWsPreludeProjection(failureResponse);
+      resolve(failureResponse);
+    };
+
+    /**
+     * A reused socket has to prove it is alive, not merely writable: the failure this deadline
+     * exists for is a socket the origin retired without closing, which accepts the frame and then
+     * says nothing. On a socket that was already open this is a cheap question (fresh-socket
+     * first-frame p50 is ~1.2s), and giving up early costs one ladder rung instead of a turn.
+     */
+    const armFirstFrameDeadline = () => {
+      if (!crossTurn || !metadata || nativeControl) return;
+      clearTimeout(firstFrameTimer);
+      firstFrameTimer = setTimeout(() => {
+        firstFrameTimer = undefined;
+        if (terminal || received || responseCommitted) return;
+        abandonReusedSocket("no frame within " + codexWsCrossTurnFirstFrameMs() + "ms", "");
+      }, codexWsCrossTurnFirstFrameMs());
     };
 
     /** (Re)start the silence bound; every inbound frame or pong is proof of life. */
@@ -701,6 +808,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         // held commit, and the committed check needs a pong from before that.
         sendPing();
         if (!terminal) schedulePing();
+        if (!terminal) armFirstFrameDeadline();
       }
     };
 
@@ -711,6 +819,8 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         return;
       }
       received = true;
+      clearTimeout(firstFrameTimer);
+      firstFrameTimer = undefined;
       if (!responseCommitted) armSilence();
       upstreamFrames += 1;
       if (firstFrameAt === null) firstFrameAt = Date.now();
@@ -870,6 +980,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
           catch (error) { failStream(error); return; }
           if (rejection) {
             terminal = true;
+            crossTurnNote(true, "refused-create-4xx");
             cleanup();
             try { controller.close(); } catch { /* unused stream already closed */ }
             session.dispose();
@@ -878,9 +989,22 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
             return;
           }
         }
+        // A reused socket that answers the new turn with a verdict instead of a response is not
+        // serving that turn: nothing has been relayed, and the ladder's next rung is a FRESH
+        // socket, the lifecycle this lane is proven with. The verdict's own words stay in the
+        // message. A refusal the hold below can project keeps its stated status instead, and a
+        // frame that vetoes or forbids replay is delivered as the turn's own answer.
+        if (crossTurn && metadata && sent && !responseCommitted && contentEvents === 0 && !nativeControl
+          && !replayUnsafe && !preludeReplayVeto
+          && (type === "error" || CONTENT_FREE_TERMINALS.has(type))
+          && turnReplayRefusal(admission.turn) === undefined
+          && !(refusalEligible && (codexWsPreOutputRefusalStatus(normalized.payload) ?? codexWsWordedOverloadStatus(normalized.payload)) !== undefined)) {
+          abandonReusedSocket("pre-content " + type, errorVerdictText(normalized.payload).trim().slice(0, 120));
+          return;
+        }
         let holdFrame = false;
         if (holdOpen && refusalEligible) {
-          refusalStatus = codexWsPreOutputRefusalStatus(normalized.payload);
+          refusalStatus = codexWsPreOutputRefusalStatus(normalized.payload) ?? codexWsWordedOverloadStatus(normalized.payload);
           if (refusalStatus !== undefined) {
             // Built before anything settles: a refusal whose metadata cannot be projected within the
             // header bounds is delivered the way it was before, in the committed body.
@@ -949,8 +1073,15 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         return;
       }
       if (!controlFrame) relayedEvents += 1;
+      if (!controlFrame && type !== "error" && !CONTENT_FREE_TERMINALS.has(type)
+        && !isEmptyCodexWsLifecycleEvent(normalized.payload) && !isCodexWsMetadataNotice(normalized.payload)) contentEvents += 1;
       if (nativeControl ? steeringEnded : (type === "response.completed" || type === "response.failed" || type === "response.incomplete" || type === "error")) {
         const completedId = correlation?.completed(normalized.payload) ?? null;
+        // The reused socket served this turn: it got a terminal answer, and every relayed content
+        // event is proof it carried real output.
+        crossTurnNote(type === "response.completed" || contentEvents > 0, "terminal:" + type);
+        // A real response also proves the LANE is healthy, which is what ends a lane hold early.
+        if (metadata && type === "response.completed") noteCodexWsLaneSuccess();
         terminal = true;
         cleanup();
         try { controller.close(); } catch { /* already closed */ }
@@ -985,6 +1116,14 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
         return;
       }
       if (sent && !terminal) {
+        // Tell the lane breaker what this close looked like BEFORE settling: a control-only close
+        // with an abnormal code is the origin refusing the transport, not this turn failing.
+        if (metadata) {
+          const stage = failureStage();
+          noteCodexWsLaneRefusal({
+            closeCode, relayedEvents, upstreamFrames, firstFrameMs: stage.firstFrameMs, elapsedMs: stage.elapsedMs,
+          });
+        }
         failStream(closedBeforeTerminalMessage(event, failureStage()), 502, { socketDied: true });
       }
     };

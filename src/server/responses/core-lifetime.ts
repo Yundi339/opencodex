@@ -1,5 +1,11 @@
 import { carryProxyError } from "../../lib/client-error-body";
 import type { TranslatorBudget } from "../../lib/translator-budget";
+import {
+  createTurnStateSniffer,
+  observeTurnStateResponseHeaders,
+  observeTurnStateUpstreamStatus,
+  type TurnStateWhere,
+} from "../turn-state-observer";
 import { carryResponseToolOwnership } from "./response-tool-ownership";
 import { carryPolicyCandidateRefusal } from "./policy-request-scope";
 import { finalizeTranslatorBudgetResponse } from "../../lib/translator-budget";
@@ -46,8 +52,20 @@ export const UPSTREAM_JSON_BODY_READ_OPTIONS = {
 
 
 
-export function finalizeOwnedTranslatorBudget(response: Response, budget: TranslatorBudget, signal?: AbortSignal): Response {
-  const finalizedResponse = carryProxyError(response, finalizeTranslatorBudgetResponse(response, budget, signal));
+export function finalizeOwnedTranslatorBudget(
+  response: Response,
+  budget: TranslatorBudget,
+  // Positional on purpose: upstream calls this (and the Rust async-contract fixture exercises it)
+  // as (response, budget, signal). The fork's read-only observer rides the fourth slot.
+  signal?: AbortSignal,
+  turnStateWhere?: TurnStateWhere,
+): Response {
+  if (turnStateWhere && response.body) {
+    observeTurnStateUpstreamStatus(response.status, turnStateWhere);
+    observeTurnStateResponseHeaders(response.headers, turnStateWhere);
+  }
+  const finalizedResponse = carryProxyError(response, finalizeTranslatorBudgetResponse(response, budget, signal,
+    turnStateWhere && response.body ? createTurnStateSniffer(turnStateWhere) : undefined));
   if (isNativePassthroughSseResponse(response)) {
     markNativePassthroughSseResponse(finalizedResponse);
   }
@@ -77,7 +95,13 @@ export function finalizeAccountLease(response: Response, release: () => void, on
         else controller.enqueue(next.value);
       } catch (error) { finish(); controller.error(error); }
     },
-    async cancel(reason) { onCancel?.(); try { await reader.cancel(reason); } finally { finish(); } },
+    async cancel(reason) {
+      // Release the slot before awaiting the producer: one that holds its cancel must not keep the
+      // serving-account slot taken for as long as the hold lasts.
+      onCancel?.();
+      finish();
+      await reader.cancel(reason);
+    },
   }, pacedQueuingStrategy(response.body)));
   const wrapped = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   carryProxyError(response, wrapped);

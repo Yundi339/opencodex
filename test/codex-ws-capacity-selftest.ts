@@ -2,10 +2,10 @@
  * Self-test for the WS prelude hold + layered capacity recovery (2026-09-24).
  *
  * Layering, cheapest path first:
- *  1. decline before any content, socket OPEN  -> resend the create frame on the live socket
- *     (1.5s, then 4s), discarding the declined attempt's held prelude;
- *  2. decline when the socket is gone or the resend budget is spent -> settle a REPLAYABLE 503 so
- *     the caller's capacity ladder re-dials a FRESH socket (5/12/25/45s);
+ *  1. decline before any content -> the pre-output hold settles a REPLAYABLE 503, and
+ *     fetchWithTransientRetry resends it quickly (1.5s, then 4s) before its paced capacity ladder
+ *     (see test/capacity-absorb-selftest.ts). The exchange itself never sends the frame twice;
+ *  2. the socket dies, or a deadline expires, with nothing relayed -> settled replayable as well;
  *  3. decline AFTER content was relayed -> forwarded untouched (a resend would double-generate).
  *
  * Also checks that a decline stated as \`response.failed\` is recognised, which the older absorb
@@ -80,6 +80,7 @@ function fakeSession(socket: ReturnType<typeof fakeSocket>, crossTurn = false) {
     hasCompleted: () => false,
     // Upstream 2.92 seeds the exchange metadata from the socket's upgrade headers.
     upgradeHeaders: () => new Headers(),
+    advertisedMessageLimit: () => undefined,
   };
 }
 
@@ -110,6 +111,7 @@ function started(crossTurn = false) {
     },
     sseFallback: (async () => new Response("fallback", { status: 500 })) as never,
     bunVersion: "1.4.0-selftest",
+    preOutputRefusalHold: { maxMs: 25_000, until: Date.now() + 25_000 },
   });
   void pending.then(() => { settled = true; }, () => { settled = true; });
   return { socket, pending, settled: () => settled };
@@ -146,17 +148,13 @@ check("A1: settled as 503", a1.status === 503, "status=" + a1.status);
 check("A1: the 503 is REPLAYABLE", a1.nonReplayable === false);
 check("A1: nothing reached the client", a1.relayed === "");
 
-// A2: decline with a live socket -> resend, twice, then settle the replayable 503.
+// A2: the same decline stated as response.failed on a live socket -> one send, replayable 503.
 const a2 = await run(async (socket) => {
   socket.emit("message", { data: EVENT.created("resp_1") });
-  socket.emit("message", { data: EVENT.overload });
-  await sleep(2200);
   socket.emit("message", { data: EVENT.overloadFailed });
-  await sleep(5000);
-  socket.emit("message", { data: EVENT.overload });
 });
-check("A2: two in-socket resends were spent", a2.sends === 3, "sends=" + a2.sends);
-check("A2: the session then settles a replayable 503", a2.status === 503 && !a2.nonReplayable, "status=" + a2.status);
+check("A2: the exchange never sends the frame twice", a2.sends === 1, "sends=" + a2.sends);
+check("A2: the session settles a replayable 503", a2.status === 503 && !a2.nonReplayable, "status=" + a2.status);
 check("A2: nothing reached the client", a2.relayed === "");
 
 // B: content first -> the decline is relayed and nothing is re-sent.

@@ -70,7 +70,15 @@ export async function handleResponses(
       sendBudget,
     }, (req, config, logCtx, options) => withSendAdmissionScope(
       () => handleResponsesInner(req, config, logCtx, options, requestDispatchers))));
-    const finalResponse = ownsBudget ? finalizeOwnedTranslatorBudget(response, translatorBudget, abortSignal) : response;
+    const finalResponse = ownsBudget
+      ? finalizeOwnedTranslatorBudget(response, translatorBudget, abortSignal, {
+        provider: logCtx.provider,
+        model: logCtx.model,
+        comboId: logCtx.comboId,
+        direction: "response",
+        transport: "http",
+      })
+      : response;
     if (!accountLoad.lease) { release(); return finalResponse; }
     return finalizeAccountLease(finalResponse, release);
   } catch (error) {

@@ -384,7 +384,15 @@ export function resetTranslatorAggregateForTests(): void {
   aggregateOverflows = 0;
 }
 
-export function finalizeTranslatorBudgetResponse(response: Response, budget: TranslatorBudget, signal?: AbortSignal): Response {
+/** A read-only witness of the relayed bytes. It can never change, delay or fail the relay. */
+export interface RelayedBodyObserver {
+  feed(chunk: Uint8Array): void;
+  finish(): void;
+}
+
+export function finalizeTranslatorBudgetResponse(
+  response: Response, budget: TranslatorBudget, signal?: AbortSignal, observer?: RelayedBodyObserver,
+): Response {
   if (!response.body) {
     budget.dispose();
     return response;
@@ -397,6 +405,10 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
     signal?.removeEventListener("abort", finalize);
     budget.dispose();
   };
+  const witness = (chunk?: Uint8Array) => {
+    if (!observer) return;
+    try { if (chunk) observer.feed(chunk); else observer.finish(); } catch { /* an observer never breaks the relay */ }
+  };
   // The transport owns cancellation and terminal precedence. Abort releases only
   // accounting here, including when no consumer ever pulls or cancels this body.
   const body = carryPacedStream(response.body, new ReadableStream<Uint8Array>({
@@ -404,15 +416,21 @@ export function finalizeTranslatorBudgetResponse(response: Response, budget: Tra
       try {
         const result = await reader.read();
         if (result.done) {
+          witness();
           finalize();
           controller.close();
-        } else controller.enqueue(result.value);
+        } else {
+          witness(result.value);
+          controller.enqueue(result.value);
+        }
       } catch (error) {
+        witness();
         finalize();
         controller.error(error);
       }
     },
     async cancel(reason) {
+      witness();
       finalize();
       await reader.cancel(reason);
     },

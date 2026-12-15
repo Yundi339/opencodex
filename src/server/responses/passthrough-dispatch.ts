@@ -28,6 +28,7 @@ import type { ResponsesEffects } from "./response-effects";
 import { transientSendCapFor, type ResponsesSendBudget } from "./request-send-budget";
 import { renewMainQuotaDispatchForAttempt } from "../../codex/main-account-cache";
 import { isCanonicalOpenAiForwardProvider, isOpenAiOperatedResponsesDestination } from "../../providers/openai-tiers";
+import { capacityWindowActive } from "../../providers/capacity-window";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { resolveConnectTimeoutMs } from "../../stall-timeout";
 import { codexSafetyBufferingFilterOptions, createTerminalStatusTracker } from "../relay";
@@ -73,6 +74,7 @@ import type { AdapterRequest } from "../../adapters/base";
 import { isXaiResponsesDestination, resolveProviderTransport } from "../../providers/xai-transport";
 import { isXaiGrokOAuth } from "../../providers/xai-privacy-mode";
 import { CODE_MODE_EXEC_TOOL_NAME } from "../../types";
+import type { OcxProviderConfig } from "../../types";
 import type { ResponsesTerminalStatus } from "../../bridge";
 import { hasPassiveAccountQuota, recordPassiveAccountQuota } from "../../providers/quota";
 import {
@@ -128,6 +130,7 @@ import { streamingContextOverflowResponse } from "./context-overflow";
 import {
   SendBudgetExhaustedError, errorDestinationLabel,
   fetchWithTransientRetry,
+  CAPACITY_RETRY_DELAYS_MS,
   applyUpstreamRecoveryInit,
   isNonReplayableResponse, isAutomaticReplayBlocked, isReplayRefusalResponse, hasUpstreamReplayRefusal, replayRefusalBodyCode,
   isConnectionResetError,
@@ -146,6 +149,7 @@ import { describeUpstreamConnectFailure } from "./upstream-error";
 import { createProviderOfflineResendWait } from "../../lib/offline-resend";
 import type { OpaqueBlobRecoveryGuard } from "./core-opaque-recovery";
 import {
+  isOpenCodeGoDestination,
   rateLimitRetryPolicyFor,
   rateLimitRetryDelayMs,
   transientRetryPolicyFor,
@@ -164,12 +168,20 @@ import {
   rotateGenericOAuthAccountOn429,
   failoverAccountSnapshot,
 } from "../../oauth/generic-account-failover";
+import { observeClientFingerprint } from "../../codex/client-fingerprint-guard";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../codex/catalog/native-models";
 import {
   attemptOpaqueBlobRecovery,
-  isEncryptedFunctionOutputRejection, retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
+  isEncryptedFunctionOutputRejection,
+  isSelfIdentifiedOpaqueBlobRejection,
+  isUnverifiableEncryptedContentMessage,
+  noteOpaqueBlobRejectedThread,
+  retainedReasoningStreamCandidate, retainedReasoningStreamRejection,
   outboundResponsesBodyCarriesEncryptedFunctionOutput,
+  outboundResponsesBodyCarriesOpaqueBlob,
+  prepareOpaqueBlobRecovery,
   resetStreamedOpaqueBlobLogContext,
+  shouldPreStripOpaqueBlob,
   consoleGoUploadRejectionBody,
   CONSOLE_GO_UPLOAD_RETRY_DELAY_MS,
   refusedReasoningEffortDowngrade, withRawBodyReasoningEffort,
@@ -196,6 +208,117 @@ import { guardPassthroughCompletion, isResetReplacementStream, parseOutboundRequ
 
 /** Transfer an uncommitted Copilot exchange to the existing translated pipeline without new admission. */
 export interface PassthroughAdapterHandoff { kind: "adapter-handoff" }
+import { withResponseAttestation } from "../../lib/response-attestation";
+import { guardNativeDegenerateOutput } from "./combo-degenerate-output";
+import { conversationKeyFromHeaders, noteThreadSlowHeaders } from "../ws-thread-transport";
+
+/**
+ * The paced capacity ladder for one provider, or nothing when it is not opted in.
+ *
+ * Only the canonical OpenAI forward row earns it by default: that is the lane whose shed answers
+ * ("Our servers are currently overloaded", 8% of one conversation's turns on 2026-09-23) are the
+ * operator's actual complaint. OCX_CAPACITY_ABSORB_ALL=1 widens it for every provider,
+ * which exists so the same path can be exercised against a local stub instead of production.
+ */
+/**
+ * Observers applied to an upstream stream before it is delivered, for every provider.
+ *
+ * Two jobs, both of them "this proxy should have said something" problems:
+ *
+ * 1. A conversation that called a provider DIRECTLY gets the same repetition guard combos have had
+ *    since the 2-minute park patch. Without it a looping native stream (the exact shape that made
+ *    a relay answer every turn with the same paragraph) was simply relayed until the client gave up.
+ *    A native turn has no second row, so the guard cuts the stream and announces the verdict; the
+ *    retry that follows is the client's, and the verdict is remembered for the lane so a combo
+ *    serving that conversation later demotes the row the loop came from.
+ * 2. Attestation: record when the origin reports a different model than the one asked for, when it
+ *    answers on a lower service tier than the one configured, or when it announces a safety buffer
+ *    that may serve the turn on a faster model. None of those raise an error, and none of them used
+ *    to leave a trace.
+ */
+function applyResponseGuards(
+  response: Response,
+  ctx: {
+    lane: string | undefined;
+    provider: string;
+    model: string;
+    configuredTier: string | undefined;
+    comboAttempt: boolean;
+    /** Marks for the latency ledger, and whether the client sent a Cookie header. */
+      timing?: { dispatchStartedAt: number; sendStartedAt: number } | undefined;
+      clientSentCookie?: boolean | undefined;
+      logCtx: { upstreamError?: string };
+      /** Called once when the upstream headers arrive, for the per-conversation slow-lane verdict. */
+      onHeaders?: ((info: { headersMs: number; lane?: string | undefined }) => void) | undefined;
+  },
+): Response {
+  if (!response.ok || !response.body) return response;
+  let guarded = response;
+  if (!ctx.comboAttempt) {
+    guarded = guardNativeDegenerateOutput(guarded, {
+      lane: ctx.lane,
+      label: ctx.provider + "/" + ctx.model,
+      onVerdict: detail => { ctx.logCtx.upstreamError = "degenerate output: " + detail; },
+    });
+  }
+  return withResponseAttestation(guarded, {
+    transport: isCodexWsUpstreamResponse(guarded) ? "ws" : "http",
+    timing: ctx.timing,
+    ...(ctx.onHeaders ? { onHeaders: ctx.onHeaders } : {}),
+    clientSentCookie: ctx.clientSentCookie,
+    requestedModel: ctx.model,
+    configuredTier: ctx.configuredTier,
+    provider: ctx.provider,
+    lane: ctx.lane,
+  });
+}
+
+/**
+ * The capacity ladder's rungs for this leg.
+ *
+ * While the provider-scoped capacity window is active (three ladder-exhausted failures inside
+ * four minutes), the ladder is trimmed to a single short rung: the window is shared knowledge
+ * now, and every further request paying for five refusals against the same open window is pure
+ * loss (2026-10-12: 100-409s per request, eight conversations, one hour). One short rung keeps
+ * the recovery promise -- the first request after the backend recovers succeeds and the window
+ * ages out four minutes behind it.
+ */
+const CAPACITY_WINDOW_DELAYS_MS: readonly number[] = [4_000];
+
+function capacityAbsorbDelays(
+  providerName: string | undefined,
+  provider: OcxProviderConfig,
+): readonly number[] | undefined {
+  if (isCanonicalOpenAiForwardProvider(provider)) {
+    return providerName !== undefined && capacityWindowActive(providerName)
+      ? CAPACITY_WINDOW_DELAYS_MS
+      : CAPACITY_RETRY_DELAYS_MS;
+  }
+  return process.env.OCX_CAPACITY_ABSORB_ALL === "1" ? CAPACITY_RETRY_DELAYS_MS : undefined;
+}
+
+/** The rate-limit 429 ladder, unchanged by the capacity window. */
+function rateLimitAbsorbDelays(provider: OcxProviderConfig): readonly number[] | undefined {
+  return capacityAbsorbDelays(undefined, provider);
+}
+
+/**
+ * The retry options every physical leg of a turn shares for a capacity or plan-limit verdict.
+ *
+ * Scoped to the canonical forward row, whose backend sheds load before running the turn. The
+ * ladder's sends are additional to the send budget and unlock only on 502/503/504, a 429, or a
+ * decline stated inside a 200 before any content; the turn-replay gate still has the last word.
+ */
+function capacityRetryOptions(providerName: string | undefined, provider: OcxProviderConfig) {
+  const canonical = isCanonicalOpenAiForwardProvider(provider);
+  return {
+    retrySlowCapacity: canonical,
+    retryCapacityDeferralsMs: capacityAbsorbDelays(providerName, provider),
+    retryRateLimitDeferralsMs: rateLimitAbsorbDelays(provider),
+    retrySsePreludeDecline: canonical,
+  };
+}
+
 
 /** Prepares and recovers one native Responses exchange before client commitment. */
 export async function preparePassthroughExchange(
@@ -278,6 +401,8 @@ export async function preparePassthroughExchange(
   // Read at each physical send: failover may move this request to another pool account.
   const accountRoute = () => codexPoolAccountEgressRoute(config, admissionState.authCtx);
   const codexWsCaller = codexWsAdmittedCaller(options.replayPrincipal, () => resolveContextPrincipal(req, config, options.admission));
+  /** Marks for the latency ledger: entry, then just before the upstream send. */
+  const dispatchStartedAt = Date.now();
   const {
     route,
     toolBridgeMaps,
@@ -393,6 +518,12 @@ export async function preparePassthroughExchange(
     // adapter has applied destination-specific injection and normalization. Client-executed tool
     // authority remains bounded to the caller-owned catalog above.
     const providerExecutedCallTypes = new Set<ProviderExecutedCallType>();
+    // A conversation the origin has already refused for opaque state sends the stripped body on
+    // its FIRST send from then on, instead of paying the refusal and the rebuild on every turn.
+    // The recovery below is what makes the strip correct; doing it a turn early only removes a
+    // send the origin was going to reject, which is also one fewer physical send for a shed
+    // verdict to land on.
+    if (shouldPreStripOpaqueBlob(logCtx.conversationId)) prepareOpaqueBlobRecovery(parsed);
     let request: Awaited<ReturnType<typeof transportState.adapter.buildRequest>>;
     try {
       request = await transportState.adapter.buildRequest(parsed, {
@@ -1029,6 +1160,13 @@ export async function preparePassthroughExchange(
       // Transient-5xx pre-stream retry (devlog/_plan/260716_claudecode_hardening/010):
       // the ChatGPT backend emits transient 502/520s that an immediate retry absorbs.
       // Body is a replayable string; nothing has streamed to the client yet.
+      /**
+       * Milliseconds this leg spent in its own absorb deferrals, so the attestation and the
+       * slow-lane verdict measure the ORIGIN's header wait rather than our pacing. Without it a
+       * turn that absorbed twice looks like a backend that took 17s longer to answer.
+       */
+      let absorbedWaitMs = 0;
+      const sendStartedAt = Date.now();
       upstreamResponse = await fetchWithTransientRetry(
         recovery => {
           // The pool-wide recovery window measures recovery traffic against observed demand,
@@ -1072,8 +1210,36 @@ export async function preparePassthroughExchange(
           claimAmbiguousResend: claimPreHeaderResend,
           // A combo fails over to another member instead of waiting once per target.
           offlineWait: options.comboAttempt ? undefined : createProviderOfflineResendWait(route.providerName, route.provider, request.url, config.offlineResendWaitSec),
+          // The FIRST send of a native request needs the capacity ladder too. It was missing here
+          // while the four recovery legs already had it, and the consequence was exact: a native
+          // gpt-6-sol turn whose first send came back 503 "Our servers are currently overloaded"
+          // went straight to the client as a capacity error (measured 2026-09-24 13:27, three in a
+          // row, sendCount=1) while the same provider on the recovery legs retried.
+          ...capacityRetryOptions(route.providerName, route.provider),
+          onCapacityWait: waitMs => { absorbedWaitMs += waitMs; },
+          // The OpenCode Go destination stalls-then-drops inference sends (ambiguous
+          // pre-header resets surfacing as refused 429s); its subscription traffic is
+          // inference-only, so a bounded reset replay here absorbs the blip instead of
+          // failing the turn. Recovery legs keep the fail-closed refusal; only this
+          // initial send is replay-eligible. Attempts stay budget-bounded via attempts.
+          replaySafe: isOpenCodeGoDestination(route.provider),
         },
       );
+      upstreamResponse = applyResponseGuards(upstreamResponse, {
+        clientSentCookie: req.headers.has("cookie"),
+        timing: { dispatchStartedAt, sendStartedAt: sendStartedAt + absorbedWaitMs },
+        lane: conversationKeyFromHeaders(req.headers),
+        // A conversation the backend keeps answering slowly is the shape the affinity re-roll
+        // exists for; without this trigger it only fires on a verdict the origin states.
+        onHeaders: ({ headersMs, lane }) => {
+          if (lane) noteThreadSlowHeaders(lane, headersMs);
+        },
+        provider: route.providerName,
+        model: route.modelId,
+        configuredTier: logCtx.configuredServiceTier,
+        comboAttempt: options.comboAttempt === true,
+        logCtx,
+      });
     } catch (err) {
       preOutputRefusals.recordOnLocalExit(err, options.abortSignal?.aborted === true || req.signal.aborted,
         config, admissionState.authCtx, route.provider, route.modelId);
@@ -1148,7 +1314,8 @@ export async function preparePassthroughExchange(
         { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url),
           attempts: remainingTransientSendBudget(transientSendAttempts()),
           overloadBackoff: overloadBackoff(),
-          reserveRetrySpend, retryFrom, onSendsConsumed: accounting.report, claimAmbiguousResend: claimPreHeaderResend },
+          reserveRetrySpend, retryFrom, onSendsConsumed: accounting.report, claimAmbiguousResend: claimPreHeaderResend,
+          ...capacityRetryOptions(route.providerName, route.provider) },
       );
     };
     const rebuildAndRefetch = async (
@@ -1244,7 +1411,7 @@ export async function preparePassthroughExchange(
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: allowance.attempts,
             overloadBackoff: overloadBackoff(),
             reserveRetrySpend, retryFrom: reserveRetrySpend() ? preserveFailureResponse : undefined, onSendsConsumed: recoveryAccounting.report,
-            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend },
+            claimAmbiguousResend: recovery === "empty-completion" ? undefined : claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider) },
         );
       } catch (err) {
         return { failed: transportFailureResponse(err, replay) };
@@ -1624,7 +1791,7 @@ export async function preparePassthroughExchange(
           },
           { abortSignal: upstream.signal, label: safeHostLabel(request.url), destination: errorDestinationLabel(request.url), attempts: remainingTransientSendBudget(transientSendAttempts()),
             overloadBackoff: overloadBackoff(),
-            reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend },
+            reserveRetrySpend, retryFrom, onSendsConsumed: failoverAccounting.report, claimAmbiguousResend: claimPreHeaderResend, ...capacityRetryOptions(route.providerName, route.provider) },
         );
       } catch (err) {
         return transportFailureResponse(err);
@@ -1643,6 +1810,10 @@ export async function preparePassthroughExchange(
         || captureAuthCtx.kind === "pool"
         || captureAuthCtx.kind === "main-pool",
     ): void => {
+      if (!isCanonicalOpenAiForwardProvider(route.provider)) return;
+      // Every canonical response is one free look at the fingerprint that reached the origin.
+      // Observation only; see codex/client-fingerprint-guard.ts for why this is never a rewrite.
+      observeClientFingerprint(req.headers, route.providerName);
       capturePassthroughAffinity(response, req.headers, captureRequest.headers, captureAuthCtx, route, parsed.modelId, credentialSubstituted);
     };
     recordDistributedResponseFailure(lastDistributedResponse ?? upstreamResponse, config, route.providerName, options.abortSignal);
@@ -1740,6 +1911,7 @@ export async function preparePassthroughExchange(
       }, rebuildAndRefetch);
       if (opaqueBlobRecovery.kind === "failed") return opaqueBlobRecovery.response;
       if (opaqueBlobRecovery.kind === "recovered") {
+        noteOpaqueBlobRejectedThread(logCtx.conversationId);
         upstreamResponse = opaqueBlobRecovery.response;
         continue passthroughRecovery;
       }
@@ -1752,7 +1924,10 @@ export async function preparePassthroughExchange(
       && (recoveryContentType.includes("text/event-stream") || (!recoveryContentType && upstreamRequestsStream))
       && !opaqueBlobRecoveryGuard.attempted
       && !configuredTransientSendBudgetExhausted()
-      && (outboundResponsesBodyCarriesEncryptedFunctionOutput(request.body) || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, request.body)));
+      // Any opaque item can be the one the destination refuses, not only a function output:
+      // measured 2026-10-08, the leasebot rejection named a reasoning item's encrypted_content.
+      && (outboundResponsesBodyCarriesOpaqueBlob(request.body)
+        || (!sendBudgetState.ambiguousResendSpent && retainedReasoningStreamCandidate(parsed, request.body)));
     if (streamedFunctionOutputCandidate) {
       const preflightLog: RequestLogContext = { model: logCtx.model, provider: logCtx.provider };
       const preflight = await preflightComboStreamResponse(upstreamResponse, preflightLog,
@@ -1760,7 +1935,8 @@ export async function preparePassthroughExchange(
           if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
           const type = (payload as { type?: unknown }).type;
           const decryptRejection = (type === "error" || type === "response.failed" || type === "response.incomplete")
-            && isEncryptedFunctionOutputRejection(JSON.stringify(payload));
+            && (isSelfIdentifiedOpaqueBlobRejection(JSON.stringify(payload))
+              || isUnverifiableEncryptedContentMessage(upstreamErrorMessageFromPayload(payload) ?? ""));
           // `detail` is a real WebSocket error shape but the generic preflight failure projector
           // intentionally understands only Responses error/message fields. Preserve only this
           // exact identity so the projected 502 can enter the existing single-shot recovery.
@@ -1786,6 +1962,7 @@ export async function preparePassthroughExchange(
           }, rebuildAndRefetch);
           if (streamedOpaqueRecovery.kind === "failed") return streamedOpaqueRecovery.response;
           if (streamedOpaqueRecovery.kind === "recovered") {
+            noteOpaqueBlobRejectedThread(logCtx.conversationId);
             resetStreamedOpaqueBlobLogContext(logCtx);
             upstreamResponse = streamedOpaqueRecovery.response;
             continue passthroughRecovery;

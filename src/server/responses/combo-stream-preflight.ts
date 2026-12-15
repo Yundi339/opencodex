@@ -45,6 +45,9 @@ const PRE_OUTPUT_CONTROL_EVENTS = new Set([
   "response.in_progress",
   "response.queued",
   "response.heartbeat",
+  "response.metadata",
+  "codex.rate_limits",
+  "codex.response.metadata",
 ]);
 
 const PRE_OUTPUT_EVENT_FIELDS = new Set([
@@ -733,6 +736,19 @@ export async function preflightComboStreamResponse(
     degeneratePrelude?: boolean;
     signal?: AbortSignal;
     onUpstreamActivity?: () => void;
+    /**
+     * Absolute time by which the child has to produce a client-visible event.
+     *
+     * The per-attempt first-byte deadline in the combo ladder is spent as soon as the response
+     * OBJECT arrives, and a relay that answers with SSE headers and then nothing settles that
+     * promise immediately: the ladder would then wait on this preflight for as long as the relay
+     * keeps the socket quiet. That silence is what makes a combo look frozen and lets one target
+     * eat the whole ladder budget. Expiring here abandons the attempt while nothing has been
+     * relayed, so the failure is still replayable on the next target.
+     */
+    zeroOutputDeadlineAt?: number;
+    /** Failure response handed back when {@link zeroOutputDeadlineAt} expires. */
+    onZeroOutputDeadline?: () => Response;
   },
 ): Promise<ComboStreamPreflightResult> {
   const retryableTerminalFor = retryableTerminal ?? ((payload: unknown) => retryableZeroOutputTerminal(payload, logCtx));
@@ -845,19 +861,36 @@ export async function preflightComboStreamResponse(
     onTerminal: status => { terminalStatus = status; },
   });
 
+  // Armed only while no output has been committed: the loop below returns `accepted` the moment a
+  // client-visible event lands, so this timer can never cut a target that already produced text.
+  let zeroOutputTimer: ReturnType<typeof setTimeout> | undefined;
+  const zeroOutputDeadlineAt = options?.zeroOutputDeadlineAt;
+  const zeroOutputDeadline = typeof zeroOutputDeadlineAt === "number"
+      && Number.isFinite(zeroOutputDeadlineAt)
+    ? new Promise<"zero-output-deadline">(resolve => {
+      zeroOutputTimer = setTimeout(
+        () => resolve("zero-output-deadline"),
+        Math.max(0, zeroOutputDeadlineAt - Date.now()),
+      );
+    })
+    : undefined;
+
   try {
     for (;;) {
       options?.signal?.throwIfAborted();
-      let next: Awaited<ReturnType<typeof reader.read>>;
+      let next: Awaited<ReturnType<typeof reader.read>> | "zero-output-deadline";
       try {
         const pendingRead = reader.read();
-        const observed = await (holdDeadline ? Promise.race([pendingRead, holdDeadline]) : pendingRead);
+        const deadlines = [holdDeadline, zeroOutputDeadline].filter(deadline => deadline !== undefined);
+        const observed = await (deadlines.length > 0 ? Promise.race([pendingRead, ...deadlines]) : pendingRead);
         options?.signal?.throwIfAborted();
         if (observed === "hold-expired") {
           // Expiry commits this child. Hand the in-flight read to the relay so its
           // eventual chunk/error is delivered exactly once, never lost to the race.
           return { kind: "accepted", response: replayBufferedResponse(response, reader, buffered, pendingRead) };
         }
+        // The abandoned read settles once the reader below is cancelled; nothing consumes it.
+        if (observed === "zero-output-deadline") void pendingRead.catch(() => undefined);
         next = observed;
       } catch (error) {
         if (!options?.replayReadErrors) throw error;
@@ -873,6 +906,15 @@ export async function preflightComboStreamResponse(
         }
         const stage = observedResponsesStage({ outputCommitted, terminalStatus, responseCreated });
         return { kind: "read-error", response: replay, error, stage };
+      }
+      if (next === "zero-output-deadline") {
+        // Nothing reached the client, so this attempt is still replayable: report the target as
+        // failed (the caller cools it down and hops) instead of holding the ladder hostage.
+        await reader.cancel("combo zero-output deadline").catch(() => undefined);
+        return {
+          kind: "failed",
+          response: options?.onZeroOutputDeadline?.() ?? new Response(null, { status: 504 }),
+        };
       }
       if (next.done) {
         inspector.finish();
@@ -935,6 +977,7 @@ export async function preflightComboStreamResponse(
   } finally {
     if (holdTimer !== undefined) clearTimeout(holdTimer);
     options?.signal?.removeEventListener("abort", cancelRead);
+    if (zeroOutputTimer !== undefined) clearTimeout(zeroOutputTimer);
     inspector.dispose();
   }
 }

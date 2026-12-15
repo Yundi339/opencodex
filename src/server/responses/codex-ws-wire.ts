@@ -378,6 +378,31 @@ export function codexWsPreOutputRefusalStatus(payload: Record<string, unknown>):
   return status;
 }
 
+/** The ChatGPT backend's own overload sentences, the only wording that stands in for a code. */
+const OVERLOAD_SENTENCE = /^(?:our servers are currently overloaded|selected model is at capacity)\b/i;
+
+/**
+ * The same refusal stated without a code: `{type:"server_error", message:"Our servers are currently
+ * overloaded..."}` and no status at all.
+ *
+ * {@link codexWsPreOutputRefusalStatus} reads structure only, and the canonical backend also sends
+ * this bare form, which then reached the client as a failed turn. Every structural rule still
+ * applies, anything that names a code, a status, a lane or a quota is left to that function, and
+ * the sentence has to open the message, so quoted text inside another error never qualifies.
+ */
+export function codexWsWordedOverloadStatus(payload: Record<string, unknown>): number | undefined {
+  if (payload.type !== "error" && payload.type !== "response.failed") return undefined;
+  if (payload.stream_id !== undefined || payload.code != null
+    || Object.hasOwn(payload, "status") || Object.hasOwn(payload, "status_code")) return undefined;
+  if (responsesFrameIsReplayUnsafe(payload) || !codexWsFrameHasNoOutput(payload)) return undefined;
+  const error = payload.type === "error" ? payload.error
+    : plainRecord(payload.response) ? payload.response.error : undefined;
+  if (!plainRecord(error) || error.code != null || (error.type != null && error.type !== "server_error")) return undefined;
+  const { message } = error;
+  return typeof message === "string" && OVERLOAD_SENTENCE.test(message.trim())
+    && !isRateLimitOrQuotaFailureMessage(message) ? 503 : undefined;
+}
+
 /**
  * The response ids a frame names, for the exchange's replay-eligibility latch (#6969): the nested
  * `response.id` and the top-level `response_id`. Null when a present id is not a string, which the

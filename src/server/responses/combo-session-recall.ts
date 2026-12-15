@@ -16,13 +16,18 @@ interface ComboRecallEntry {
   servingModel?: string;
   responseModel: string;
   at: number;
-  /** UTF-8 size of `responseModel`, the only client-influenced field of unbounded length. */
+  /** UTF-8 size of responseModel, the only client-influenced field of unbounded length. */
   bytes: number;
   /** Present only when a JEV decision, not ordinary Combo policy, set the completed request's effort. */
   turnEffort?: ComboTurnEffort;
   /** A quota-only turn whose Combo, target or provider left the config. It keeps the lane so its continuation is refused. */
   orphaned?: true;
+  /** Recent warm targets, most recent first. */
+  recent?: Array<Pick<OcxComboTarget, "provider" | "model"> & { at: number }>;
 }
+
+/** How long a target stays "warm" enough to prefer for the same lane. */
+const RECENT_TARGET_TTL_MS = 20 * 60 * 1000;
 
 const RECALL_CAPACITY = 256;
 const RECALL_TTL_MS = 30 * 60 * 1000;
@@ -94,7 +99,7 @@ export function rememberComboForLane(
   // a newer selection that this function has no ordering information to compare against.
   const bytes = boundedModelBytes(responseModel);
   if (bytes === null) return;
-  const entry = {
+  const entry: ComboRecallEntry = {
     comboId,
     target: { provider: target.provider, model: target.model },
     responseModel,
@@ -104,6 +109,14 @@ export function rememberComboForLane(
     ...(routeIdentity ? { routeIdentity } : {}),
     ...(servingModel ? { servingModel } : {}),
   };
+  const previous = recall.get(lane);
+  if (previous && previous.comboId === comboId) {
+    const key = targetKey(entry.target);
+    entry.recent = [
+      ...(targetKey(previous.target) !== key ? [{ ...previous.target, at: previous.at }] : []),
+      ...(previous.recent ?? []).filter(recent => targetKey(recent) !== key),
+    ].slice(0, 3);
+  }
   if (liveOwners && !ownsEntry(liveOwners, entry)) return;
   deleteEntry(lane);
   recall.set(lane, entry);
@@ -131,6 +144,63 @@ export function quotaOnlyComboForLane(lane: string | undefined): string | undefi
 export function servingModelForLane(lane: string | undefined, comboId: string): string | undefined {
   const entry = lane ? recall.get(lane) : undefined;
   return entry?.comboId === comboId && Date.now() - entry.at < RECALL_TTL_MS ? entry.servingModel : undefined;
+}
+
+/**
+ * The target that last served this lane for this combo, so selection can stay put.
+ *
+ * An ordered ladder re-picks from the top on every turn: a conversation that had settled on
+ * provider B returns to A the moment A's cooldown expires, which throws away the upstream prompt
+ * cache and makes the model re-read the whole context on a cold account. Sticky selection keeps
+ * the lane on one account until that account actually fails, and the successful failover
+ * re-stamps this entry, so the session moves once and then stays there.
+ */
+export function recalledComboTargetForLane(
+  lane: string | undefined,
+  comboId: string,
+): Pick<OcxComboTarget, "provider" | "model"> | undefined {
+  if (!lane || !comboId) return undefined;
+  const entry = recall.get(lane);
+  if (!entry || entry.comboId !== comboId) return undefined;
+  if (Date.now() - entry.at >= RECALL_TTL_MS) return undefined;
+  return entry.target;
+}
+
+/**
+ * Recent targets for this lane, most recent first, newest-target excluded at the caller's option.
+ *
+ * Ordered by recency so the picker can take the first one that is still eligible: the point is to
+ * stay on a provider whose cache this conversation already primed.
+ */
+/**
+ * Drop this lane's sticky target, so the next turn selects from the ladder again.
+ *
+ * Used when the sticky target fails in a way the ladder cannot replay past (a forward target that
+ * accepted the turn and went silent): staying sticky on it would make every later turn start on
+ * the same broken provider and end there. The next success re-stamps the entry elsewhere.
+ */
+export function forgetComboForLane(lane: string | undefined, comboId: string): void {
+  if (!lane) return;
+  const entry = recall.get(lane);
+  if (entry && entry.comboId === comboId) deleteEntry(lane);
+}
+
+export function recalledComboTargetsForLane(
+  lane: string | undefined,
+  comboId: string,
+): Array<Pick<OcxComboTarget, "provider" | "model">> {
+  if (!lane || !comboId) return [];
+  const entry = recall.get(lane);
+  if (!entry || entry.comboId !== comboId) return [];
+  const now = Date.now();
+  const out: Array<Pick<OcxComboTarget, "provider" | "model">> = [];
+  if (now - entry.at < RECENT_TARGET_TTL_MS) out.push(entry.target);
+  for (const recent of entry.recent ?? []) {
+    if (now - recent.at >= RECENT_TARGET_TTL_MS) continue;
+    if (out.some(target => targetKey(target) === targetKey(recent))) continue;
+    out.push({ provider: recent.provider, model: recent.model });
+  }
+  return out;
 }
 
 export function recallComboForLane(

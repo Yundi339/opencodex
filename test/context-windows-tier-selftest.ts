@@ -9,7 +9,7 @@
  * Run: bun test/context-windows-tier-selftest.ts
  */
 const PKG = new URL("../src", import.meta.url).pathname.replace(/\/$/, "");
-const { contextWindowTierMax, catalogHintsFromModelsApiItem } = await import(PKG + "/codex/catalog/model-hints.ts");
+const { catalogHintsFromModelsApiItem } = await import(PKG + "/codex/catalog/model-hints.ts");
 
 let failures = 0;
 function check(label: string, ok: boolean, detail = "") {
@@ -17,7 +17,9 @@ function check(label: string, ok: boolean, detail = "") {
   if (!ok) failures += 1;
 }
 
-// The helper itself.
+// The tier reader, seen through the catalog row that uses it.
+const contextWindowTierMax = (tiers: unknown) =>
+  catalogHintsFromModelsApiItem("xai", { id: "grok-4.7", context_windows: tiers } as never).contextWindow;
 check("the tier array's maximum wins", contextWindowTierMax([256000, 500000]) === 500000);
 check("a single-tier array still resolves", contextWindowTierMax([256000]) === 256000);
 check("sorts are irrelevant", contextWindowTierMax([500000, 256000]) === 500000);

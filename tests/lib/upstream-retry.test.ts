@@ -1306,3 +1306,83 @@ for (const [value, expected] of [["provider/model-v1", "provider/model-v1"], ["c
     expect(clientFacingModelText({} as never)).toBe("the requested model");
   });
 }
+
+/**
+ * The plan limiter's 429 is a pre-execution verdict, so absorbing it cannot duplicate work.
+ *
+ * Measured 2026-10-05/06 on the official row: `rate_limit_exceeded`, headers-only, ~1s, five in
+ * nine hours on the two busiest conversations, and the turn after the ladder completed. Without an
+ * opt-in ladder a 429 stays exactly what it was -- a non-transient status the caller owns.
+ */
+describe("fetchWithTransientRetry: upstream 429 ladder", () => {
+  test("absorbs a rate-limit 429 and returns the next attempt", async () => {
+    silenceWarn();
+    const { calls, doFetch } = mockDoFetch([
+      new Response(null, { status: 429 }),
+      new Response("ok", { status: 200 }),
+    ]);
+    const res = await fetchWithTransientRetry(doFetch, { attempts: 1, retryRateLimitDeferralsMs: [1, 1] });
+    expect(res.status).toBe(200);
+    expect(calls.length).toBe(2);
+  });
+
+  test("honours an explicit Retry-After instead of the rung", async () => {
+    silenceWarn();
+    const { doFetch } = mockDoFetch([
+      new Response(null, { status: 429, headers: { "retry-after": "0" } }),
+      new Response("ok", { status: 200 }),
+    ]);
+    const res = await fetchWithTransientRetry(doFetch, { attempts: 1, retryRateLimitDeferralsMs: [60_000] });
+    expect(res.status).toBe(200);
+  });
+
+  test("hands the 429 back once the ladder is spent", async () => {
+    silenceWarn();
+    const { calls, doFetch } = mockDoFetch([new Response(null, { status: 429 })]);
+    const res = await fetchWithTransientRetry(doFetch, { attempts: 1, retryRateLimitDeferralsMs: [1] });
+    expect(res.status).toBe(429);
+    expect(calls.length).toBe(2);
+  });
+
+  test("a Retry-After past the ceiling is not slept through", async () => {
+    silenceWarn();
+    const { calls, doFetch } = mockDoFetch([
+      new Response(null, { status: 429, headers: { "retry-after": "600" } }),
+      new Response("ok", { status: 200 }),
+    ]);
+    const res = await fetchWithTransientRetry(doFetch, { attempts: 1, retryRateLimitDeferralsMs: [1] });
+    expect(res.status).toBe(429);
+    expect(calls.length).toBe(1);
+  });
+
+  test("without the opt-in a 429 is still handed straight back", async () => {
+    silenceWarn();
+    const { calls, doFetch } = mockDoFetch([
+      new Response(null, { status: 429 }),
+      new Response("ok", { status: 200 }),
+    ]);
+    const res = await fetchWithTransientRetry(doFetch, { attempts: 3 });
+    expect(res.status).toBe(429);
+    expect(calls.length).toBe(1);
+  });
+
+  test("a capacity rung still dispatches after the shared base allowance is spent", async () => {
+    // The incident: ChatGPT answered "Our servers are currently overloaded" inside a 200 prelude,
+    // the 4s rung was authorized, and then the shared send gate refused it with
+    // SendBudgetExhaustedError. The client saw the capacity error the rung exists to absorb.
+    silenceWarn();
+    const { calls, doFetch } = mockDoFetch([
+      new Response("busy", { status: 503, headers: { "content-type": "application/json" } }),
+      new Response("ok", { status: 200, headers: { "content-type": "text/event-stream" } }),
+    ]);
+    let allowed = 1;
+    const reporter = Object.assign(() => {}, { beforeSend: () => allowed-- > 0 });
+    const res = await fetchWithTransientRetry(doFetch, {
+      attempts: 3,
+      retryCapacityDeferralsMs: [1],
+      onSendsConsumed: reporter,
+    });
+    expect(res.status).toBe(200);
+    expect(calls.length).toBe(2);
+  });
+});
