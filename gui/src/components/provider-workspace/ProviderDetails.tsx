@@ -91,7 +91,7 @@ export default function ProviderDetails({
   preset?: CatalogPreset;
   /** Tab to open on mount; lets the page persist the active tab across provider switches. */
   initialTab?: ProviderDetailTab;
-  /** Called whenever the active tab changes so the page can remember it. */
+  /** Called when the user picks a tab; focus requests and fallbacks are not reported. */
   onTabChange?: (tab: ProviderDetailTab) => void;
   usageTotals?: ProviderUsageTotals;
   modelUsage?: ProviderModelUsageRow[];
@@ -495,6 +495,7 @@ export default function ProviderDetails({
           <ProviderUsage
             item={item}
             apiBase={apiBase}
+            targetKey={targetKey}
             usageTotals={usageTotals}
             quotaReport={quotaReport}
             currentQuotaReading={currentQuotaReading}

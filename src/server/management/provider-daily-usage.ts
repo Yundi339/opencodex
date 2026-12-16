@@ -1,16 +1,12 @@
-import { createHash } from "node:crypto";
-import { closeSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWriteFileAsync, atomicWriteFileNoFollowStreamed } from "../../config/atomic-write";
+import { atomicWriteFileAsync } from "../../config/atomic-write";
 import { getConfigDir } from "../../config/paths";
 import { baseProviderLabel } from "../../providers/label";
 import {
-  currentUsageLogRevision, usageFileRevision, usageLogIdentityKey, usageLogRevisionKey,
-  type PersistedUsageEntry, type UsageLogRevision,
+  currentUsageLogRevision, usageLogIdentityKey, usageLogRevisionKey, type PersistedUsageEntry,
 } from "../../usage/log";
-import {
-  scanUsageLedgerCooperatively, USAGE_LEDGER_BOUNDARY_DIGEST_BYTES, UsageLedgerRebuildRequiredError,
-} from "../../usage/ledger-scanner";
+import { scanUsageLedgerCooperatively, UsageLedgerRebuildRequiredError } from "../../usage/ledger-scanner";
 import { cacheTokensFromUsage, usageAttributions } from "../../usage/summary";
 import { usageDisplayTotalTokens } from "../../usage/totals";
 
@@ -23,14 +19,11 @@ type Counters = {
 };
 export type ProviderDaySource = Counters & { kind: "loopback" | "configured" | "environment" | "unknown"; keyId?: string };
 export type ProviderDay = Counters & { day: string; sources: ProviderDaySource[] };
-type Checkpoint = { identity: string; size: number; offset: number; digest: string };
+type Checkpoint = { identity: string; revision: string; size: number; offset: number; digest: string };
 type Snapshot = {
   version: 1;
   timeZone: string;
-  checkpoint: Checkpoint & { revision: string };
-  // Both positions describe identical totals. Only the one matching the active file is usable.
-  replacement?: Checkpoint;
-  retainedHistory?: true;
+  checkpoint: Checkpoint;
   incomplete: boolean;
   totals: Counters;
   providerTotals: Record<string, Counters>;
@@ -38,6 +31,10 @@ type Snapshot = {
 };
 type SnapshotState = { path: string; snapshot?: Snapshot; flight?: Promise<Snapshot> };
 let active: SnapshotState | undefined;
+
+/** Days kept per provider. The panel pages through them 30 at a time. */
+const DAILY_WINDOW_DAYS = 90;
+
 export function clearProviderDailyUsageCacheForTests(): void { active = undefined; }
 
 const counterNames = ["requests", "inputTokens", "cachedInputTokens", "outputTokens", "totalTokens"] as const;
@@ -53,7 +50,7 @@ function validCounters(value: Counters): boolean {
 }
 
 function validCheckpoint(value: Checkpoint): boolean {
-  return !!value && typeof value.identity === "string" && Number.isSafeInteger(value.size)
+  return !!value && typeof value.identity === "string" && typeof value.revision === "string" && Number.isSafeInteger(value.size)
     && Number.isSafeInteger(value.offset) && value.offset >= 0 && value.offset <= value.size
     && typeof value.digest === "string" && /^[a-f0-9]{64}$/.test(value.digest);
 }
@@ -62,7 +59,6 @@ function load(path: string): Snapshot | undefined {
   try {
     const value = JSON.parse(readFileSync(path, "utf8")) as Snapshot;
     if (value.version !== 1 || typeof value.timeZone !== "string" || !validCheckpoint(value.checkpoint)
-      || typeof value.checkpoint.revision !== "string" || (value.replacement && !validCheckpoint(value.replacement))
       || typeof value.incomplete !== "boolean" || !validCounters(value.totals)
       || !value.providerTotals || !Object.values(value.providerTotals).every(validCounters)
       || !value.providers || Array.isArray(value.providers)) return undefined;
@@ -82,18 +78,13 @@ function state(): SnapshotState {
   return active;
 }
 
-function persist(owner: SnapshotState, value: Snapshot): void {
-  atomicWriteFileNoFollowStreamed(owner.path, fd => writeFileSync(fd, JSON.stringify(value)));
-  owner.snapshot = value;
-}
-
 function dayFormatter(timeZone: string): Intl.DateTimeFormat {
   return new Intl.DateTimeFormat("sv-SE", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
 }
 
 function dayWindow(today: string): string {
   const date = new Date(today + "T00:00:00Z");
-  date.setUTCDate(date.getUTCDate() - 29);
+  date.setUTCDate(date.getUTCDate() - (DAILY_WINDOW_DAYS - 1));
   return date.toISOString().slice(0, 10);
 }
 
@@ -161,91 +152,65 @@ async function build(now: number, base?: Snapshot, from?: Checkpoint): Promise<S
   return result;
 }
 
-function refresh(owner: SnapshotState, now: number, mode: "fresh" | "rebuild" | "snapshot"): Promise<Snapshot> {
+/**
+ * Bring the snapshot up to the current ledger, sharing one scan between callers.
+ *
+ * Appends fold into the stored totals. Any other change, including a size-limit trim, recounts
+ * the rows that are still in the ledger, which is what every other usage view reports too.
+ */
+function refresh(owner: SnapshotState, now: number): Promise<Snapshot> {
   const observed = currentUsageLogRevision();
-  const identity = usageLogIdentityKey(observed);
-  const revision = usageLogRevisionKey(observed);
   const prior = owner.snapshot;
-  if (prior?.checkpoint.revision === revision) return Promise.resolve(prior);
-  const size = observed?.size ?? 0;
-  const original = prior?.checkpoint;
-  const replacement = prior?.replacement;
-  const rotated = replacement?.identity === identity && size >= replacement.size;
-  const append = rotated ? replacement
-    : original?.identity === identity && size > original.size && original.offset > 0 ? original : undefined;
-  const canServeCached = prior && (mode === "snapshot"
-    || (mode === "rebuild" && original?.identity === identity && size === original.size));
-  if (prior?.retainedHistory && !append) {
-    // An external rewrite cannot be reconciled to retired rows. Keep their only surviving totals.
-    if (mode !== "fresh") return Promise.resolve({ ...prior, incomplete: true });
-    return Promise.reject(new UsageLedgerRebuildRequiredError("content_changed"));
-  }
-  const pending = owner.flight ??= (async () => {
-    // Give an interactive read a chance to return before the scan's first chunk.
-    if (mode === "snapshot" && prior) await Bun.sleep(0);
+  if (prior?.checkpoint.revision === usageLogRevisionKey(observed)) return Promise.resolve(prior);
+  const from = prior?.checkpoint;
+  const appended = !!from && from.identity === usageLogIdentityKey(observed)
+    && (observed?.size ?? 0) > from.size && from.offset > 0;
+  return owner.flight ??= (async () => {
     let result: Snapshot;
     try {
-      result = await build(now, append ? prior : undefined, append);
+      result = await build(now, appended ? prior : undefined, appended ? from : undefined);
     } catch (error) {
-      // A published rotation is the only surviving record of the discarded rows.
-      if (!(error instanceof UsageLedgerRebuildRequiredError) || !append || rotated || prior?.retainedHistory) throw error;
+      if (!(error instanceof UsageLedgerRebuildRequiredError) || !appended) throw error;
       result = await build(now);
     }
-    if (rotated || prior?.retainedHistory) result.retainedHistory = true;
     if (active === owner) {
+      owner.snapshot = result;
       // ACL hardening on Windows can take seconds. Keep the event loop free while it runs.
       await atomicWriteFileAsync(owner.path, JSON.stringify(result));
-      owner.snapshot = result;
     }
     return result;
   })().finally(() => { owner.flight = undefined; });
-  if (canServeCached) {
-    void pending.catch(() => undefined);
-    return Promise.resolve(prior);
-  }
-  return pending;
 }
 
-export async function refreshProviderUsageSnapshot(): Promise<void> {
-  await refresh(state(), Date.now(), "fresh");
-}
-
-/** Persist both positions before allowing the raw ledger rename. */
-export function prepareProviderUsageTrim(source: UsageLogRevision, replacementPath: string, removedBytes: number): void {
-  const owner = state();
-  const snapshot = owner.snapshot;
-  if (!snapshot || snapshot.checkpoint.revision !== usageLogRevisionKey(source)) {
-    throw new UsageLedgerRebuildRequiredError("content_changed");
-  }
-  const replacement = usageFileRevision(replacementPath);
-  const offset = snapshot.checkpoint.offset - removedBytes;
-  if (!replacement || offset <= 0 || replacement.size !== source.size - removedBytes) {
-    throw new UsageLedgerRebuildRequiredError("boundary_mismatch");
-  }
-  const length = Math.min(offset, USAGE_LEDGER_BOUNDARY_DIGEST_BYTES);
-  const bytes = Buffer.allocUnsafe(length);
-  const fd = openSync(replacementPath, "r");
-  try {
-    if (readSync(fd, bytes, 0, length, offset - length) !== length) {
-      throw new UsageLedgerRebuildRequiredError("boundary_mismatch");
-    }
-  } finally { closeSync(fd); }
-  persist(owner, { ...snapshot, replacement: {
-    identity: usageLogIdentityKey({ ...replacement, path: source.path }),
-    size: replacement.size,
-    offset,
-    digest: createHash("sha256").update(bytes).digest("hex"),
-  } });
-}
-
+/**
+ * Daily usage of one configured provider.
+ *
+ * A first scan of a large ledger takes far longer than a request may. After `waitMs` this answers
+ * with the last committed snapshot (or no days at all) and `refreshing: true`; the scan goes on
+ * and a later read returns its result.
+ */
 export async function readProviderDailyUsage(
-  provider: string, ids: string[], now = Date.now(), mode: "rebuild" | "snapshot" = "rebuild",
+  provider: string, ids: string[], now = Date.now(), waitMs?: number,
 ) {
-  const snapshot = await refresh(state(), now, mode);
+  const owner = state();
+  const pending = refresh(owner, now);
+  let current: Snapshot | undefined;
+  if (waitMs === undefined) current = await pending;
+  else {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<undefined>(resolve => { timer = setTimeout(resolve, waitMs, undefined); });
+    // Losing the race must not turn a later scan failure into an unhandled rejection.
+    pending.catch(() => undefined);
+    try { current = await Promise.race([pending, expired]); } finally { clearTimeout(timer); }
+  }
+  const snapshot = current ?? owner.snapshot;
+  if (!snapshot) return { days: [], totals: emptyCounters(), usageIncomplete: false, refreshing: true };
+  // The ledger folds account-qualified names into their provider; look the provider up the same way.
+  const label = baseProviderLabel(provider);
   const today = dayFormatter(snapshot.timeZone).format(now);
   const floor = dayWindow(today);
   const names = new Set(ids.filter(id => ids.indexOf(id) === ids.lastIndexOf(id)));
-  const days = Object.hasOwn(snapshot.providers, provider) ? snapshot.providers[provider]! : [];
+  const days = Object.hasOwn(snapshot.providers, label) ? snapshot.providers[label]! : [];
   return {
     days: days.filter(day => day.day >= floor && day.day <= today).map(day => {
       const sources = new Map<string, ProviderDaySource>();
@@ -260,7 +225,8 @@ export async function readProviderDailyUsage(
       }
       return { ...day, sources: [...sources.values()] };
     }),
-    totals: Object.hasOwn(snapshot.providerTotals, provider) ? snapshot.providerTotals[provider]! : emptyCounters(),
+    totals: Object.hasOwn(snapshot.providerTotals, label) ? snapshot.providerTotals[label]! : emptyCounters(),
     usageIncomplete: snapshot.incomplete,
+    refreshing: current === undefined,
   };
 }

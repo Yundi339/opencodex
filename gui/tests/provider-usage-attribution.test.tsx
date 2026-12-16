@@ -63,3 +63,11 @@ test("the provider table qualifies unresolved requests without hiding their usag
   expect(markup).toContain("width:80%");
   expect(markup).not.toContain("~$");
 });
+
+test("the same-origin dashboard, whose API base is empty, shows daily usage", () => {
+  const render = (apiBase?: string) => renderToStaticMarkup(<LanguageProvider>
+    <ProviderUsage item={item} apiBase={apiBase} />
+  </LanguageProvider>);
+  expect(render("")).toContain("Daily usage");
+  expect(render()).not.toContain("Daily usage");
+});

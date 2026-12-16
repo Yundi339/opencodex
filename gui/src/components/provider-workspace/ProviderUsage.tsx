@@ -11,9 +11,10 @@ import type { AccountQuotaReading, ProviderUsageTotals, ProviderModelUsageRow } 
 import ProviderCurrentQuota from "./ProviderCurrentQuota";
 import ProviderDailyUsage from "./ProviderDailyUsage";
 
-export default function ProviderUsage({ item, apiBase, usageTotals, quotaReport, currentQuotaReading, quotaIdentity, modelUsage, onRefreshQuota }: {
+export default function ProviderUsage({ item, apiBase, targetKey, usageTotals, quotaReport, currentQuotaReading, quotaIdentity, modelUsage, onRefreshQuota }: {
   item: WorkspaceItem;
   apiBase?: string;
+  targetKey?: string;
   usageTotals?: ProviderUsageTotals;
   quotaReport?: ProviderQuotaReportView;
   currentQuotaReading?: AccountQuotaReading;
@@ -72,7 +73,8 @@ export default function ProviderUsage({ item, apiBase, usageTotals, quotaReport,
         )}
       </div>
 
-      {apiBase && <ProviderDailyUsage apiBase={apiBase} provider={item.name} />}
+      {/* An empty base is the same-origin dashboard, not a missing one. */}
+      {apiBase !== undefined && <ProviderDailyUsage apiBase={apiBase} targetKey={targetKey} provider={item.name} />}
       {sortedModels.length > 0 && (
         <div className="pws-usage-block">
           <h3 className="pws-section-title">{t("pws.modelBreakdown")}</h3>

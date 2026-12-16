@@ -1396,7 +1396,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
       if (!hasOwnProvider(config.providers, providerUsage)) return jsonResponse({ error: "unknown provider" }, 404);
       const usageKeys = config.apiKeys ?? [];
       const { readProviderDailyUsage } = await import("./provider-daily-usage");
-      const result = await readProviderDailyUsage(providerUsage, usageKeys.map(key => key.id), Date.now(), "snapshot");
+      const result = await readProviderDailyUsage(providerUsage, usageKeys.map(key => key.id), Date.now(), 1_000);
       return jsonResponse({ ...result, keys: usageKeys.map(({ id, name }) => ({ id, name })) }, 200);
     }
     if (removeExpiredApiKeyRotations(config)) {
