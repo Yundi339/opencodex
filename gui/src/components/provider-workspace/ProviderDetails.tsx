@@ -33,9 +33,14 @@ import { oauthCredentialSlot } from "../../../../src/oauth/credential-siblings";
 
 type Tab = "overview" | "models" | "usage" | "accounts" | "settings";
 
+/** Tab ids exposed to the page so it can keep the active tab across provider switches. */
+export type ProviderDetailTab = Tab;
+
 export default function ProviderDetails({
   item,
   preset,
+  initialTab,
+  onTabChange,
   usageTotals,
   modelUsage,
   quotaReport,
@@ -84,6 +89,10 @@ export default function ProviderDetails({
 }: {
   item: WorkspaceItem;
   preset?: CatalogPreset;
+  /** Tab to open on mount; lets the page persist the active tab across provider switches. */
+  initialTab?: ProviderDetailTab;
+  /** Called when the user picks a tab; focus requests and fallbacks are not reported. */
+  onTabChange?: (tab: ProviderDetailTab) => void;
   usageTotals?: ProviderUsageTotals;
   modelUsage?: ProviderModelUsageRow[];
   quotaReport?: ProviderQuotaReportView;
@@ -146,7 +155,11 @@ export default function ProviderDetails({
   const settingsTargetKey = targetKey ?? "";
   const settingsTargetLabel = targetLabel ?? providerDraftTargetLabel(settingsTargetKey);
   const localDraftStore = useMemo(() => draftStore ?? createProviderDraftStore(), [draftStore]);
-  const [tab, setTab] = useState<Tab>("overview");
+  const [tab, setTabState] = useState<Tab>(initialTab ?? "overview");
+  const setTab = useCallback((next: Tab) => {
+    setTabState(next);
+    onTabChange?.(next);
+  }, [onTabChange]);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [pendingLeave, setPendingLeave] = useState<{ next: Tab | "deselect"; targetKey: string } | null>(null);
   const [leaveSaving, setLeaveSaving] = useState(false);
@@ -177,6 +190,12 @@ export default function ProviderDetails({
   const free = useMemo(() => isFreeProvider(item), [item]);
   const local = useMemo(() => isLocalProvider(item), [item]);
   const authSurface = useMemo(() => providerAuthSurface(item), [item]);
+  // A persisted tab may point at Accounts while this provider has no account surface
+  // (e.g. the selection switched providers). Adjust during render like the accountsFocus
+  // block below, using the raw setter so parent state is never written from render.
+  if (tab === "accounts" && !authSurface) {
+    setTabState("overview");
+  }
   const activeOAuthAccount = accounts?.find(account => account.active);
   const currentQuotaReading = authSurface === "oauth-accounts"
     ? accounts?.find(account => account.active)
@@ -271,7 +290,7 @@ export default function ProviderDetails({
       return;
     }
     setTab(next);
-  }, [tab, settingsDirty, settingsTargetKey]);
+  }, [tab, settingsDirty, settingsTargetKey, setTab]);
 
   // Adjust related state when accountsFocusToken changes during render (not in an
   // effect) so the Accounts tab is selected without a one-frame stale paint.
@@ -284,7 +303,7 @@ export default function ProviderDetails({
       if (settingsDirty && tab === "settings") {
         setPendingLeave({ next: "accounts", targetKey: settingsTargetKey });
       } else {
-        setTab("accounts");
+        setTabState("accounts");
       }
     }
   }
@@ -295,7 +314,7 @@ export default function ProviderDetails({
   if (scopedSettingsFocusToken !== seenSettingsFocusToken) {
     setSeenSettingsFocusToken(scopedSettingsFocusToken);
     if (scopedSettingsFocusToken) {
-      setTab("settings");
+      setTabState("settings");
       setAccountModeFocusToken(settingsFocusField === "account-mode" ? scopedSettingsFocusToken : 0);
     }
   }
@@ -475,6 +494,8 @@ export default function ProviderDetails({
         {tab === "usage" && (
           <ProviderUsage
             item={item}
+            apiBase={apiBase}
+            targetKey={targetKey}
             usageTotals={usageTotals}
             quotaReport={quotaReport}
             currentQuotaReading={currentQuotaReading}

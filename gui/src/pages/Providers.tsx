@@ -2,7 +2,7 @@ import { useTargetOAuthState } from "./use-target-oauth-state";
 import { readUsageResponseJson, usageSummary30dResourceKey } from "../usage-summary-resource";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ProviderWorkspaceShell, { type AddProviderIntent } from "../components/provider-workspace/ProviderWorkspaceShell";
-import ProviderDetails from "../components/provider-workspace/ProviderDetails";
+import ProviderDetails, { type ProviderDetailTab } from "../components/provider-workspace/ProviderDetails";
 import type { ProviderAuthHandlers } from "../components/provider-workspace/types";
 import { matchingWorkspacePreset, type CatalogPreset } from "../components/provider-catalog/provider-presets";
 import { isAccountProvider, type WorkspaceProvider } from "../provider-workspace/catalog";
@@ -259,6 +259,12 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
   const [busy, setBusy] = useState<string | null>(null);
   const [loginInfo, setLoginInfo] = useState<{ provider: string; url?: string; instructions?: string; deviceCode?: string; browserLaunch?: BrowserLaunch } | null>(null);
   const [workspaceSelected, setWorkspaceSelected] = useState<string | null>(null);
+  // Persist the active detail tab across provider switches so clicking 用量 and then
+  // another provider keeps showing usage instead of resetting to the overview tab.
+  const [providerDetailTab, setProviderDetailTab] = useState<ProviderDetailTab>("overview");
+  // Focus requests answered by a later tab choice. The detail pane remounts on every provider
+  // switch, so without this an old request would win over the tab the user chose since.
+  const [handledFocus, setHandledFocus] = useState({ accounts: 0, settings: 0 });
   const [addIntent, setAddIntent] = useState<AddProviderIntent | null>(null);
   const [removeConfirmName, setRemoveConfirmName] = useState<string | null>(null);
   // A destructive confirmation belongs to the target that opened it. Close it when the
@@ -698,6 +704,11 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
           return (
           <ProviderDetails
             key={item.name}
+            initialTab={providerDetailTab}
+            onTabChange={tab => {
+              setProviderDetailTab(tab);
+              setHandledFocus({ accounts: accountsFocus.token, settings: settingsFocus.token });
+            }}
             item={item}
             preset={matchingWorkspacePreset(item, presetResource.data ?? [])}
             usageTotals={data.usageTotals}
@@ -725,9 +736,9 @@ export default function Providers({ apiBase, targetKey, targetLabel }: { apiBase
             accounts={accountSets[item.name]?.accounts ?? []}
             keys={keyPools[item.name] ?? []}
             accountLoadState={accountLoadStates[item.name] ?? (item.authMode === "oauth" ? "idle" : "ready")}
-            accountsFocusToken={accountsFocus.token}
+            accountsFocusToken={accountsFocus.token === handledFocus.accounts ? 0 : accountsFocus.token}
             accountsFocusProvider={accountsFocus.provider}
-            settingsFocusToken={settingsFocus.token}
+            settingsFocusToken={settingsFocus.token === handledFocus.settings ? 0 : settingsFocus.token}
             settingsFocusProvider={settingsFocus.provider}
             settingsFocusField={settingsFocus.field}
             switchingAccountId={switchingAccounts[item.name]?.accountId ?? null}
